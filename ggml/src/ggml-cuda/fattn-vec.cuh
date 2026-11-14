@@ -50,7 +50,7 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -166,7 +166,7 @@ static __global__ void flash_attn_ext_vec(
     K += nb13*sequence + nb12*(head0 / gqa_ratio);
     V += nb23*sequence + nb22*(head0 / gqa_ratio);
 
-    const half * maskh  = (const half  *) (mask + nb33*(sequence % ne33) + nb31*ic0);
+    const half * maskh  = mask ? (const half  *) (mask + nb33*(sequence % ne33) + nb32*(head0 % ne32) + nb31*ic0) : nullptr;
 
     // The host only batches heads (ncols2 > 1) when max_bias == 0, so the slope is per block.
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
@@ -1050,7 +1050,8 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         const int gqa_ratio = Q->ne[2] / K->ne[2];
 
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        const bool use_gqa_opt = GGML_CUDA_CC_IS_RDNA4(cc) && mask && max_bias == 0.0f && logit_softcap == 0.0f &&
+        // a mask with a head dimension is not shared by the Q heads of a K/V head
+        const bool use_gqa_opt = GGML_CUDA_CC_IS_RDNA4(cc) && mask && mask->ne[2] == 1 && max_bias == 0.0f && logit_softcap == 0.0f &&
             K->ne[1] % FATTN_KQ_STRIDE == 0;
 
         if (use_gqa_opt && gqa_ratio % 8 == 0) {

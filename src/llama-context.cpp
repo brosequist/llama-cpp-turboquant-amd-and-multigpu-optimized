@@ -3367,6 +3367,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_MINIMAX_M3) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
+    if (model.arch == LLM_ARCH_INKLING2) {
+        // depth mixes, short convolutions and the relative bias: about 32 nodes per tensor
+        return std::max<uint32_t>(1024u, 32u * model.n_tensors());
+    }
     uint32_t res = std::max<uint32_t>(1024u, 8u * model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
