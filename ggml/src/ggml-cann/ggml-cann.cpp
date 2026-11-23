@@ -2652,6 +2652,7 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             }
             return true;
         case GGML_OP_FLASH_ATTN_EXT:
+            if (ggml_flash_attn_ext_has_indexed_bias(op)) { return false; } // the indexed bias runs on the CPU (and falls back to a dense mask elsewhere)
             {
 #ifdef ASCEND_310P
                 // FA not support on 310p device

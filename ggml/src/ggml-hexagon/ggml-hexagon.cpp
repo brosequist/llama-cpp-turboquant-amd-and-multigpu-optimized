@@ -4151,6 +4151,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             break;
 
         case GGML_OP_FLASH_ATTN_EXT:
+            if (ggml_flash_attn_ext_has_indexed_bias(op)) { return false; } // the indexed bias runs on the CPU (and falls back to a dense mask elsewhere)
             supp = ggml_hexagon_supported_flash_attn_ext(sess, op);
             break;
 
