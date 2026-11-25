@@ -1033,6 +1033,10 @@ class tensor_traits_common : public tensor_traits_base {
                         return true;
                 }
             case GGML_OP_FLASH_ATTN_EXT:
+                // the indexed bias is handled by the generic CPU path
+                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+                    return false;
+                }
                 forward_flash_attn_ext_f16(params, op);
                 return true;
             case GGML_OP_CONT:
