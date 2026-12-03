@@ -577,6 +577,10 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_SCALE,
     LLM_TENSOR_HC_ATTN_NORM,   // qwen4exp
     LLM_TENSOR_HC_ATTN_DOWN,   // qwen4exp
+    LLM_TENSOR_HC_ATTN_DOWN_INJECT, // qwen4exp
+    LLM_TENSOR_HC_FFN_DOWN_INJECT,  // qwen4exp
+    LLM_TENSOR_ATTN_QKV_GATE,       // qwen4exp
+    LLM_TENSOR_SSM_BETA_ALPHA_CAT,  // qwen4exp
     LLM_TENSOR_HC_ATTN_UP,     // qwen4exp
     LLM_TENSOR_HC_ATTN_INJECT, // qwen4exp
     LLM_TENSOR_HC_FFN_NORM,    // qwen4exp
