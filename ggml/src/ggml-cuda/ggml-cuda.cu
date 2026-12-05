@@ -4414,10 +4414,19 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // the fused kernel handles the norm/neox rope modes only
     const int mode = ((const int32_t *) rope->op_params)[2];
-    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
+    }
+
+    if (mode & GGML_ROPE_TYPE_MROPE) {
+        int sections[4];
+        memcpy(sections, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
+        const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+        if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
+            return false;
+        }
     }
 
     const int n_dims = ((const int32_t *) rope->op_params)[1];
@@ -4426,6 +4435,27 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     }
 
     return true;
+}
+
+// SET_ROWS part of the fused RMS_NORM + MUL + ROPE + VIEW + SET_ROWS. Unlike ggml_cuda_should_fuse_rope_set_rows()
+// it takes every rope mode the fused kernel has and only f32/f16 caches (a q8_0 cache keeps the rope + q8_0 fusion).
+static bool ggml_cuda_should_fuse_rms_norm_rope_set_rows(const ggml_tensor * rope,
+                                                         const ggml_tensor * view,
+                                                         const ggml_tensor * set_rows) {
+    if (view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+    if (rope->src[0]->ne[3] != 1) {
+        return false;
+    }
+    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (set_rows->src[1]->type != GGML_TYPE_I64) {
+        return false;
+    }
+    // the view must flatten the heads of each token into one row
+    return ggml_is_contiguous(view) && view->ne[0] == rope->ne[0] * rope->ne[1] && view->ne[1] == rope->ne[2];
 }
 
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
@@ -4978,11 +5008,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * view     = cgraph->nodes[node_idx + 3];
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
-        // fork: the fused kernel stores f32/f16 only; a q8_0 cache keeps the rope + q8_0 SET_ROWS fusion
-        if ((set_rows->type == GGML_TYPE_F32 || set_rows->type == GGML_TYPE_F16) &&
-            ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
-            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+            ggml_cuda_should_fuse_rms_norm_rope_set_rows(rope, view, set_rows)) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
