@@ -74,6 +74,7 @@ Any combination of `f32`/`f16`/`bf16`/`q8_0`/`q4_0`/`q4_1`/`iq4_nl`/`q5_0`/`q5_1
 | `LLAMA_MTP_DRAFT_VOCAB` | unset | MTP draft: keep only the first N rows of the draft output head, so the draft proposes token ids below N; the target still verifies every token |
 | `LLAMA_MTP_DRAFT_TYPE` | unset | MTP draft: requantize the kept output-head rows to this type (for example `q4_K`); only read when `LLAMA_MTP_DRAFT_VOCAB` trims the head |
 | `LLAMA_MTP_PROF` | unset | MTP draft: a non-zero value logs target decode and draft time per batch; adds stream syncs, for measurements only |
+| `LLAMA_QSA_KPOOL` | unset | qwen4exp QSA: `0` keeps the old indexer path, which pools every indexer key again on each ubatch, instead of the persistent pooled keys (ggml-org k-pool port). A turbo K cache always uses the old path |
 | `GGML_TQ_DP4A`              | unset   | CUDA: TQ decode kernel override for measurements: unset = per architecture (dp4a on NVIDIA, CDNA, RDNA2, RDNA3.0), `1`/`0` force dp4a/scalar. TQ3_1S ignores it on non-HIP builds |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Optional upstream attention rotation for K / V (TurboQuant manages its own rotation); needs a quantized type and a head dim that is a multiple of 64 |
 | `LLAMA_ATTN_ROT_K_NROT`     | `64`    | Rotation tile size for the optional upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |

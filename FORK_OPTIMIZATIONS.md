@@ -269,6 +269,7 @@ Every behaviour change below can be turned off at run time, which is how each on
 | `GGML_CUDA_GDN_ROWS=1` | off | Uses the row-per-warp GATED_DELTA_NET port instead of the default column kernel (4 state columns per warp, ggml-org #30087) |
 | `LLAMA_MTP_DRAFT_VOCAB=<rows>` | off | Keeps only the first rows of the MTP draft's output head (#31037 port); production uses 65536 |
 | `LLAMA_MTP_PROF=1` | off | Logs per-batch target decode vs MTP `process()` / draft time (adds syncs). Not in the TheTom PR |
+| `LLAMA_QSA_KPOOL=0` | on | qwen4exp QSA goes back to pooling every indexer key on each ubatch instead of the persistent pooled keys (k-pool port of ggml-org #29751 and follow-ups) |
 
 TheTom's own knobs (`GGML_CUDA_Q8CACHE`, `GGML_CUDA_FUSE_CHAIN`, `TURBO_*`, …) are listed in AGENTS.md.
 
