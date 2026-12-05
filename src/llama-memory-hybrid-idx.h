@@ -173,8 +173,9 @@ public:
     //   blk_cells I32 [ratio*n_blocks, ns] cells making up each block
     //   blk_pos   I32 [4*n_blocks*ns]      mrope position rows of each block's first token
     //   bias      F32 [n_kv, n_tokens/ns, ns] -inf where invisible, large where always visible
+    // tail != nullptr selects the block pick layout: bias is 0 for a visible full block and -inf else, tail holds the cells of the incomplete block (padded with n_kv)
     void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
-                       ggml_tensor * bias, const llama_ubatch * ubatch, uint32_t ratio,
+                       ggml_tensor * bias, ggml_tensor * tail, const llama_ubatch * ubatch, uint32_t ratio,
                        bool blk_bias) const;
 
 private:

@@ -828,13 +828,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 // mean-pooled indexer key, plus the incomplete tail. set_input resolves the cache layout.
 class llm_graph_input_qsa : public llm_graph_input_i {
 public:
-    llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias) :
-        mctx(mctx), ratio(ratio), blk_bias(blk_bias) {}
+    llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, bool pick) :
+        mctx(mctx), ratio(ratio), blk_bias(blk_bias), pick(pick) {}
     virtual ~llm_graph_input_qsa() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias);
+        mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, pick ? tail : nullptr, ubatch, ratio, blk_bias);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -854,12 +854,15 @@ public:
         res &= params.ubatch.n_tokens % n_stream == 0;
 
         res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
-        res &= cell_blk->ne[0]  == n_kv;
-        res &= cell_blk->ne[1]  == n_stream;
+        res &= pick || (cell_blk->ne[0] == n_kv && cell_blk->ne[1] == n_stream);
         res &= blk_cells->ne[0] == (int64_t) ratio*n_blocks;
         res &= blk_pos->ne[0]   == 4*n_blocks*n_stream;
         res &= bias->ne[0]      == (blk_bias ? n_blocks : n_kv);
         res &= bias->ne[1]      == params.ubatch.n_tokens/n_stream;
+
+        if (pick) {
+            res &= n_stream == 1 && tail->ne[1] == params.ubatch.n_tokens;
+        }
 
         return res;
     }
@@ -870,12 +873,16 @@ public:
     ggml_tensor * blk_cells = nullptr;   // I32 [ratio*n_blocks, n_stream]
     ggml_tensor * blk_pos   = nullptr;   // I32 [4*n_blocks*n_stream]
     ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
+    ggml_tensor * tail      = nullptr;   // I32 [ratio - 1, n_tokens], pick layout only
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t ratio;
 
     // the per-cell half of the bias is the attention mask, so only the per-block half is uploaded
     const bool blk_bias;
+
+    // top-k over blocks and a fused mask (ggml_top_k_mask) instead of top-k over cells
+    const bool pick;
 };
 
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
@@ -909,6 +916,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tps && kq_mask->ne[3] == n_stream &&
         cparams.causal_attn && !hparams.use_alibi;
 
+    const bool pick = blk_bias && n_stream == 1 && r > 1 && cparams.fused_top_k_mask;
+
     // nothing above depends on the layer, so the layers sharing a ratio share one input set
     llm_graph_input_qsa * inp = nullptr;
 
@@ -916,18 +925,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     if (it != qsa_inps.end()) {
         inp = it->second;
     } else {
-        auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias);
+        auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias, pick);
 
         qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-        qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
+        qsa->cell_blk  = pick ? nullptr : ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
         qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_blocks, n_stream);
         qsa->blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_blocks*n_stream);
         qsa->bias      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream);
 
-        ggml_set_input(qsa->cell_blk);
+        if (!pick) {
+            ggml_set_input(qsa->cell_blk);
+        }
         ggml_set_input(qsa->blk_cells);
         ggml_set_input(qsa->blk_pos);
         ggml_set_input(qsa->bias);
+
+        if (pick) {
+            qsa->tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r - 1, n_tokens);
+            ggml_set_input(qsa->tail);
+        }
 
         inp = qsa.get();
         res->add_input(std::move(qsa));
@@ -997,6 +1013,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     score = summed;
     cb(score, "indexer_score", il);
+
+    if (pick) {
+        // -inf drops the blocks that are not live, so top_k_mask skips them
+        score = ggml_add(ctx0, score, inp->bias);
+
+        const int64_t n_top = std::min<int64_t>(n_blocks, hparams.indexer_top_k/r);
+        ggml_tensor * top = ggml_top_k(ctx0, ggml_reshape_2d(ctx0, score, n_blocks, n_tokens), n_top);
+
+        ggml_tensor * blocks = ggml_reshape_2d(ctx0, inp->blk_cells, r, n_blocks);
+
+        // the kq_mask still drops future and foreign cells of the tail
+        ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top, ggml_reshape_2d(ctx0, score, n_blocks, n_tokens), blocks, inp->tail);
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+        cb(sel, "indexer_sel", il);
+
+        return sel;
+    }
 
     // one value per block, so it is cheaper to bias here than after the cells are expanded
     if (blk_bias) {
@@ -1069,6 +1102,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
+
+    // build_qsa_top_k returns the ready mask on the pick path
+    if (top_k->type != GGML_TYPE_I32) {
+        ggml_tensor * cur = build_attn_mha(q_cur, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il), nullptr, top_k, nullptr, nullptr, 0, kq_scale, il);
+        cb(cur, "kqv_out", il);
+
+        if (inp->self_v_rot) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot);
+        }
+
+        return cur;
+    }
 
     // prepare new kq mask - starts filled with -INFINITY
     ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);

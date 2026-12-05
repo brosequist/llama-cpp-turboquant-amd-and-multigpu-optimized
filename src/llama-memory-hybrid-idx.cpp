@@ -628,16 +628,19 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         ggml_tensor * blk_cells,
         ggml_tensor * blk_pos,
         ggml_tensor * bias,
+        ggml_tensor * tail,
         const llama_ubatch * ubatch,
         uint32_t ratio,
         bool blk_bias) const {
     GGML_ASSERT(ratio > 0);
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(cell_blk->buffer));
+    // the pick layout does not use cell_blk
+    GGML_ASSERT(cell_blk == nullptr || ggml_backend_buffer_is_host(cell_blk->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(blk_cells->buffer));
 
-    const int64_t n_kv     = cell_blk->ne[0];
-    const int64_t n_ns     = cell_blk->ne[1];        // streams in this ubatch
+    const int64_t n_kv     = get_idx()->get_n_kv();
+    const int64_t n_ns     = blk_cells->ne[1];       // streams in this ubatch
     const int64_t n_blocks = blk_pos->ne[0]/(4*n_ns);
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t r        = ratio;
@@ -645,10 +648,14 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     GGML_ASSERT(n_tokens % n_ns == 0);
     const int64_t n_tps = n_tokens/n_ns;             // tokens per stream
 
-    int32_t * dst_cell_blk  = (int32_t *) cell_blk->data;
+    int32_t * dst_cell_blk  = cell_blk ? (int32_t *) cell_blk->data : nullptr;
     int32_t * dst_blk_cells = (int32_t *) blk_cells->data;
     int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
     float   * dst_bias      = (float   *) bias->data;
+    int32_t * dst_tail      = tail ? (int32_t *) tail->data : nullptr;
+    const int64_t n_tail    = tail ? tail->ne[0] : 0;
+
+    GGML_ASSERT(!tail || (blk_bias && n_ns == 1));
 
     // a block is keyed on (sequence set, index bucket): a unified cache counts every sequence
     // from zero, so the bucket alone would pool two sequences into one block
@@ -665,6 +672,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     std::vector<int32_t>  grp_slot0;
     std::vector<uint64_t> grp_slots;
     std::vector<int32_t>  grp_bid;
+    std::vector<int32_t>  grp_cells;
     std::vector<int32_t>  bid_idx;
     std::vector<int32_t>  bid_cell;
     std::vector<int32_t>  bid_slot0;
@@ -679,7 +687,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
         const auto & cells = mem->get_mem_idx()->get_cells(seq_of_stream);
 
-        int32_t * cur_cell_blk  = dst_cell_blk  + s*n_kv;
+        int32_t * cur_cell_blk  = dst_cell_blk ? dst_cell_blk + s*n_kv : nullptr;
         int32_t * cur_blk_cells = dst_blk_cells + s*(r*n_blocks);
 
         std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
@@ -717,6 +725,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             grp_slot0.clear();
             grp_slots.clear();
             grp_bid  .clear();
+            grp_cells.clear();
 
             oor = false;
             dup = false;
@@ -751,6 +760,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
                     grp_slot0.push_back(-1);
                     grp_slots.push_back(0);
                     grp_bid  .push_back(-1);
+                    grp_cells.resize(grp_cells.size() + r, -1);
 
                     grp_head[pb] = g;
                 }
@@ -761,6 +771,8 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
                 cell_grp[j]   = g;
                 grp_slots[g] |= bit;
+
+                grp_cells[g*r + idx%r] = (int32_t) j;
 
                 if (idx%r == 0) {
                     grp_slot0[g] = (int32_t) j;
@@ -861,7 +873,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
                 cur_blk_cells[blk_of[j]*r + (idx%r)] = (int32_t) j;
             }
 
-            cur_cell_blk[j] = blk_of[j] < 0 ? dead_bid : blk_of[j];
+            if (cur_cell_blk) {
+                cur_cell_blk[j] = blk_of[j] < 0 ? dead_bid : blk_of[j];
+            }
         }
 
         for (int64_t ii = 0; ii < n_tps; ++ii) {
@@ -895,6 +909,36 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
             // the tail is an incomplete block and is always visible, as in the reference
             const int64_t tail_start = (q + 1)/r*r;
+
+            if (dst_tail) {
+                // pick layout: a full block before the tail competes, the tail cells are kept as extra cells
+                float * cur_blk_bias = dst_bias + i*n_blocks;
+
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    const bool live = b < n_bid && bid_idx[b] < tail_start && cells.seq_has((uint32_t) bid_cell[b], seq_id);
+                    cur_blk_bias[b] = live ? 0.0f : -INFINITY;
+                }
+
+                int32_t * cur_tail = dst_tail + i*n_tail;
+                int64_t   n_cur    = 0;
+
+                const int64_t pb_tail = tail_start/r;
+
+                if (pb_tail < n_blocks) {
+                    for (int32_t g = grp_head[pb_tail]; g >= 0; g = grp_next[g]) {
+                        for (int64_t k = 0; k < r && tail_start + k <= q && n_cur < n_tail; ++k) {
+                            const int32_t j = grp_cells[g*r + k];
+                            if (j >= 0 && cells.seq_has((uint32_t) j, seq_id)) {
+                                cur_tail[n_cur++] = j;
+                            }
+                        }
+                    }
+                }
+
+                std::fill(cur_tail + n_cur, cur_tail + n_tail, (int32_t) n_kv);
+
+                continue;
+            }
 
             if (blk_bias) {
                 // a block sits wholly inside or outside the tail, so one value covers it
