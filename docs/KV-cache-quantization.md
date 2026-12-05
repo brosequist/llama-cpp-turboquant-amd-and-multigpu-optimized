@@ -127,6 +127,7 @@ disagree, the code wins and both need fixing in the same PR.
 | `LLAMA_MTP_DRAFT_TYPE` | unset | MTP draft: requantize the kept output-head rows to this type (for example `q4_K`); only read when `LLAMA_MTP_DRAFT_VOCAB` trims the head |
 | `LLAMA_MTP_PROF` | unset | MTP draft: a non-zero value logs target decode and draft time per batch; adds stream syncs, for measurements only |
 | `LLAMA_QSA_KPOOL` | unset | qwen4exp QSA: `0` keeps the old indexer path, which pools every indexer key again on each ubatch, instead of the persistent pooled keys (ggml-org k-pool port). A turbo K cache always uses the old path |
+| `LLAMA_GRAPH_TIMING` | unset | `1` logs, when a context is freed, the host time spent per ubatch phase: graph builds vs reuses, build, scheduler alloc, set inputs, the sync before a reuse, and compute submission. Diagnostic only |
 | `GGML_TQ_DP4A`                  | unset   | CUDA: TQ decode kernel override for measurements: unset = per architecture (dp4a on NVIDIA, CDNA, RDNA2, RDNA3.0), `1`/`0` force dp4a/scalar. TQ3_1S ignores it on non-HIP builds |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Enable upstream #21038 attention rotation for K / V; needs a quantized type and a head dim that is a multiple of 64 |
 | `LLAMA_ATTN_ROT_K_NROT`         | `64`    | Rotation tile size for the optional upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |

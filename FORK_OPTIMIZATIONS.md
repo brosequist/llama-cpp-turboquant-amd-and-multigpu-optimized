@@ -270,6 +270,7 @@ Every behaviour change below can be turned off at run time, which is how each on
 | `LLAMA_MTP_DRAFT_VOCAB=<rows>` | off | Keeps only the first rows of the MTP draft's output head (#31037 port); production uses 65536 |
 | `LLAMA_MTP_PROF=1` | off | Logs per-batch target decode vs MTP `process()` / draft time (adds syncs). Not in the TheTom PR |
 | `LLAMA_QSA_KPOOL=0` | on | qwen4exp QSA goes back to pooling every indexer key on each ubatch instead of the persistent pooled keys (k-pool port of ggml-org #29751 and follow-ups) |
+| `LLAMA_GRAPH_TIMING=1` | off | Logs host time per ubatch phase (graph build, sched alloc, set inputs, reuse sync, compute submit) when the context is freed |
 
 TheTom's own knobs (`GGML_CUDA_Q8CACHE`, `GGML_CUDA_FUSE_CHAIN`, `TURBO_*`, …) are listed in AGENTS.md.
 

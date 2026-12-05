@@ -328,6 +328,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        const char * LLAMA_GRAPH_TIMING = getenv("LLAMA_GRAPH_TIMING");
+        graph_timing = LLAMA_GRAPH_TIMING && atoi(LLAMA_GRAPH_TIMING) != 0;
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -806,6 +809,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (graph_timing && (gt_n_build + gt_n_reuse) > 0) {
+        LLAMA_LOG_INFO("%s: graph timing: %lld builds, %lld reuses | build %.1f ms, sched alloc %.1f ms, set inputs %.1f ms, reuse sync %.1f ms, compute submit %.1f ms\n", __func__,
+                (long long) gt_n_build, (long long) gt_n_reuse, gt_build_us/1e3, gt_alloc_us/1e3, gt_inputs_us/1e3, gt_sync_us/1e3, gt_compute_us/1e3);
+    }
 
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -2248,11 +2256,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
         if (cparams.pipeline_parallel) {
+            const int64_t t0 = graph_timing ? ggml_time_us() : 0;
             ggml_backend_sched_synchronize(sched.get());
             sched_pending = false;
+            if (graph_timing) {
+                gt_sync_us += ggml_time_us() - t0;
+            }
         }
 
         n_reused++;
+        gt_n_reuse++;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -2260,11 +2273,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t_build0 = graph_timing ? ggml_time_us() : 0;
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        const int64_t t_build1 = graph_timing ? ggml_time_us() : 0;
+        gt_build_us += t_build1 - t_build0;
+        gt_n_build++;
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -2277,21 +2292,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        if (graph_timing) {
+            gt_alloc_us += ggml_time_us() - t_build1;
+        }
 
         gf_res_prev_active = res;
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t0 = graph_timing ? ggml_time_us() : 0;
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (graph_timing) {
+            gt_inputs_us += ggml_time_us() - t0;
+        }
     }
 
+    const int64_t t_comp0 = graph_timing ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (graph_timing) {
+        gt_compute_us += ggml_time_us() - t_comp0;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

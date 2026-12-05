@@ -461,4 +461,8 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // LLAMA_GRAPH_TIMING=1: host time per ubatch phase, printed when the context is freed
+    bool    graph_timing = false;
+    int64_t gt_n_build = 0, gt_n_reuse = 0, gt_build_us = 0, gt_alloc_us = 0, gt_inputs_us = 0, gt_compute_us = 0, gt_sync_us = 0;
 };
