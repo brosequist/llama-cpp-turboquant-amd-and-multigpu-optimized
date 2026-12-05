@@ -510,8 +510,9 @@ static void launch_gated_delta_net(
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
-    static const bool gdn_legacy = getenv("GGML_CUDA_GDN_LEGACY") != nullptr && atoi(getenv("GGML_CUDA_GDN_LEGACY")) != 0;
-    if (!gdn_legacy && S_v % GDN_ROWS_BLOCK_DV == 0) {
+    // the column kernel with gdn_cols_per_warp columns per warp is faster for prefill on RDNA4 and equal for decode
+    static const bool gdn_rows = getenv("GGML_CUDA_GDN_ROWS") != nullptr && atoi(getenv("GGML_CUDA_GDN_ROWS")) != 0;
+    if (gdn_rows && S_v % GDN_ROWS_BLOCK_DV == 0) {
         const dim3 rows_grid(H, n_seqs, (S_v + GDN_ROWS_BLOCK_DV - 1) / GDN_ROWS_BLOCK_DV);
         const dim3 rows_block(warp_size, GDN_ROWS_NUM_WARPS, 1);
         const ggml_cuda_kernel_launch_params rows_params = ggml_cuda_kernel_launch_params(rows_grid, rows_block, 0, stream);

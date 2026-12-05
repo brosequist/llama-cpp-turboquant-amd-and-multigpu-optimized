@@ -122,7 +122,7 @@ disagree, the code wins and both need fixing in the same PR.
 | `GGML_CUDA_ROPE_Q8_FUSE` | unset | CUDA: `0` runs the K rope separately from the q8_0 KV cache write |
 | `GGML_CUDA_MMVF_SMALL_BS` | unset | CUDA, RDNA4 only: `0` keeps the default mmvf block size for 65-128-row GEMVs |
 | `GGML_CUDA_MMVF_UNROLL` | unset | CUDA: `0` turns off the unrolled f32 loads in the mmvf inner loop |
-| `GGML_CUDA_GDN_LEGACY` | unset | CUDA: a non-zero value uses the column-per-thread GATED_DELTA_NET kernel instead of the row-per-warp one |
+| `GGML_CUDA_GDN_ROWS` | unset | CUDA: a non-zero value uses the row-per-warp GATED_DELTA_NET kernel instead of the default column kernel (4 state columns per warp) |
 | `LLAMA_MTP_DRAFT_VOCAB` | unset | MTP draft: keep only the first N rows of the draft output head, so the draft proposes token ids below N; the target still verifies every token |
 | `LLAMA_MTP_DRAFT_TYPE` | unset | MTP draft: requantize the kept output-head rows to this type (for example `q4_K`); only read when `LLAMA_MTP_DRAFT_VOCAB` trims the head |
 | `LLAMA_MTP_PROF` | unset | MTP draft: a non-zero value logs target decode and draft time per batch; adds stream syncs, for measurements only |

@@ -266,7 +266,7 @@ Every behaviour change below can be turned off at run time, which is how each on
 | `GGML_CUDA_MMVF_SMALL_BS=0` | on | 65–128-row mmvf GEMVs keep the default block size (RDNA4 only) |
 | `GGML_CUDA_MMVF_UNROLL=0` | on | The f32 GEMV inner loop is not unrolled |
 | `GGML_CUDA_NO_MIXED_ARCH_WORKAROUND=1` | off | Skips the chunked mmf/mmvf routing for mixed-arch GEMMs and uses rocBLAS (needs ROCm ≥ 7.12; slower here) |
-| `GGML_CUDA_GDN_LEGACY=1` | off | Uses the original column-per-thread GATED_DELTA_NET kernel instead of the row-per-warp port |
+| `GGML_CUDA_GDN_ROWS=1` | off | Uses the row-per-warp GATED_DELTA_NET port instead of the default column kernel (4 state columns per warp, ggml-org #30087) |
 | `LLAMA_MTP_DRAFT_VOCAB=<rows>` | off | Keeps only the first rows of the MTP draft's output head (#31037 port); production uses 65536 |
 | `LLAMA_MTP_PROF=1` | off | Logs per-batch target decode vs MTP `process()` / draft time (adds syncs). Not in the TheTom PR |
 
