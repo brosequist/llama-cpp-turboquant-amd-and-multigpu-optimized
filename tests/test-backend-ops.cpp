@@ -3066,7 +3066,10 @@ struct test_rms_norm_mul_rope : public test_case {
     const float eps;
     const bool multi_add; // test a sequence of adds feeding into rms_norm
     const bool set_rows;
+    const bool broadcast; // multiply by a 1D [ne0] weight, as model norm weights are
     int mode;
+    const ggml_type set_rows_type;
+    const int n_rot;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3075,13 +3078,34 @@ struct test_rms_norm_mul_rope : public test_case {
 
     bool run_whole_graph() override { return true; }
 
+    // the ADD fusions run first after a multi-ADD, and rope + q8_0 SET_ROWS takes precedence for rope_norm
+    const char * required_fusion() override {
+        static const bool off = getenv("GGML_CUDA_RMS_NORM_ROPE") != nullptr && atoi(getenv("GGML_CUDA_RMS_NORM_ROPE")) == 0;
+        if (off || multi_add || (mode & GGML_ROPE_TYPE_MROPE)) {
+            return nullptr;
+        }
+        if (set_rows && set_rows_type == GGML_TYPE_Q8_0 && mode == GGML_ROPE_TYPE_NORMAL) {
+            return nullptr;
+        }
+        return "rms_norm_mul_rope";
+    }
+
     std::string vars() override {
-        return VARS_TO_STR5(ne, eps, multi_add, set_rows, mode);
+        std::string s = VARS_TO_STR6(ne, eps, multi_add, set_rows, broadcast, mode);
+        if (set_rows && set_rows_type != GGML_TYPE_F16) {
+            s += "," + VAR_TO_STR(set_rows_type);
+        }
+        if (n_rot > 0) {
+            s += "," + VAR_TO_STR(n_rot);
+        }
+        return s;
     }
 
     test_rms_norm_mul_rope(std::array<int64_t, 4> ne, float eps = 1e-6f, bool multi_add = false,
-                           bool set_rows = false, int mode = GGML_ROPE_TYPE_NORMAL)
-        : ne(ne), eps(eps), multi_add(multi_add), set_rows(set_rows), mode(mode) {}
+                           bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
+                           ggml_type set_rows_type = GGML_TYPE_F16, int n_rot = 0)
+        : ne(ne), eps(eps), multi_add(multi_add), set_rows(set_rows), broadcast(broadcast), mode(mode),
+          set_rows_type(set_rows_type), n_rot(n_rot) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], 1);
@@ -3092,44 +3116,81 @@ struct test_rms_norm_mul_rope : public test_case {
             a = ggml_add(ctx, ggml_add(ctx, a, b), c);
         }
 
-        a = ggml_mul(ctx, ggml_rms_norm(ctx, a, eps), b);
+        ggml_tensor * w = broadcast ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]) : b;
 
-        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2]);
+        a = ggml_mul(ctx, ggml_rms_norm(ctx, a, eps), w);
 
-        ggml_tensor * rope = ggml_rope(ctx, a, pos, ne[0], mode);
+        const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
+        const int  n_dims   = n_rot > 0 ? n_rot : (int) ne[0];
+
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2] * (is_mrope ? 4 : 1));
+
+        ggml_tensor * rope;
+        if (is_mrope) {
+            const int pairs = n_dims / 2;
+            int sections[4] = {
+                n_rot > 0 ? pairs - 2 * (pairs / 3) : n_dims / 3,
+                n_rot > 0 ? pairs / 3               : n_dims / 3,
+                n_rot > 0 ? pairs / 3               : n_dims / 3,
+                0
+            };
+            rope = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        } else {
+            rope = ggml_rope(ctx, a, pos, n_dims, mode);
+        }
 
         ggml_tensor * out;
 
         if (set_rows) {
             ggml_tensor * view = ggml_view_2d(ctx, rope, ne[0] * ne[1], ne[2], rope->nb[2], 0);
 
-            ggml_tensor * dst = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, ne[0] * ne[1], ne[2] * ne[3], 1, 1);
+            ggml_tensor * dst = ggml_new_tensor_2d(ctx, set_rows_type, ne[0] * ne[1], ne[2] * 2);
             ggml_set_name(dst, "dst");
 
-            ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, ne[2], 1, 1);
+            ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ne[2]);
             ggml_set_name(row_idxs, "row_idxs");
 
             out = ggml_set_rows(ctx, dst, view, row_idxs);
-            ggml_set_name(out, "out");
+            if (ggml_is_quantized(set_rows_type)) {
+                // compare the dequantized cache, as the turbo SET_ROWS tests do
+                out = ggml_cpy(ctx, out, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0] * ne[1], ne[2] * 2));
+            }
         } else {
             out = rope;
         }
+        ggml_set_name(out, "out");
 
         return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
-                if (ggml_is_view_op(t->op)) {
-                    continue;
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64) {
+                init_set_rows_row_ids(t, ne[2] * 2);
+            } else if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % 512;
                 }
-
-                init_set_rows_row_ids(t, ne[2]);
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    double max_nmse_err() override {
+        if (set_rows && ggml_is_quantized(set_rows_type)) {
+            // a value near a rounding boundary may land on the other side in the fused kernel
+            return set_rows_type == GGML_TYPE_Q8_0 ? 1e-4 : 5e-2;
+        }
+        if (ne[0] == 8192) {
+            return 5e-6;
+        }
+        return test_case::max_nmse_err();
     }
 };
 
@@ -10239,17 +10300,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (auto multi_add : {false, true}) {
         for (auto set_rows : {false, true}) {
-            for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
-                test_cases.emplace_back(new test_rms_norm_mul_rope({768, 1, 1, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 1, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 5, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({128, 32, 2, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 2, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({128, 32, 50, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 50, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({8192, 2, 2, 1}, 1e-6f, multi_add, set_rows, rope));
-                test_cases.emplace_back(new test_rms_norm_mul_rope({8192, 2, 2, 1}, 1e-6f, multi_add, set_rows, rope));
+            for (auto broadcast : {false, true}) {
+                for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({768, 1, 1, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 1, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({768, 3, 5, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 32, 2, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 2, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 32, 50, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 50, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({8192, 2, 2, 1}, 1e-6f, multi_add, set_rows, broadcast, rope));
+                }
             }
+        }
+    }
+    // fork: K cache types. rope_norm into q8_0 keeps the rope + q8_0 SET_ROWS fusion, turbo SET_ROWS runs on its own
+    for (auto rope : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+        for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({256, 4, 7, 1}, 1e-6f, false, true, true, rope, type));
         }
     }
     for (int64_t d_conv : {3, 4, 9}) {
