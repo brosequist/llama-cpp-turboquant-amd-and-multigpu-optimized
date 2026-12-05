@@ -1458,6 +1458,7 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    sched_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2219,7 +2220,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    // a new graph takes the next input copy of the scheduler, so it can start while the previous ubatch still computes
+    const bool reuse_blocks = cparams.pipeline_parallel && sched_pending;
+
+    if (!graph_reuse_disable && !reuse_blocks && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2227,6 +2231,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         // that the previous compute is still reading.
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
+            sched_pending = false;
         }
 
         n_reused++;
@@ -3409,6 +3414,7 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched) {
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    sched_pending = true;
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }

@@ -435,6 +435,9 @@ private:
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
 
+    // a graph_compute_async may still run; with pipeline parallelism the next ubatch then builds a new graph instead of reusing it
+    bool sched_pending = false;
+
     enum llama_decode_phase decode_phase =
         LLAMA_DECODE_PHASE_AUTOMATIC;
 
