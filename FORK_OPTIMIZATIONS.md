@@ -76,6 +76,7 @@ mistaken for a fork that tracks that branch. As of that date it differs from the
 | Multi-GPU | Mixed-architecture HIP routing of float GEMMs through ggml's mmf/mmvf kernels instead of rocBLAS; one TurboQuant InnerQ scale per KV device. Offered to TheTom as [#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420) |
 | RDNA4 kernels and fusions | MoE MMVQ routing for single tokens, fused MoE expert sum, gate/up + GLU fusion for 2-4 tokens, rope + SET_ROWS into a q8_0 KV cache, batched CPY, narrow CONCAT, residual ADD folded into RMS_NORM, mmvf block sizes. Each has an off switch (see "Environment knobs added by this fork"). They are tuned and tested on gfx1201 + gfx1200 only |
 | MTP | Only the last `h_nextn` row is kept for prompt batches; optional trimmed and requantized draft head |
+| Server | `response_format: json_object` constrains output with the JSON grammar (the base left it unconstrained, so models could wrap JSON in markdown fences) |
 | Build | `.devops/rocm.Dockerfile` uses ROCm 10.1.0 (TheTom: 7.2.1); the production image is built with `ROCM_DOCKER_ARCH='gfx1200;gfx1201'` only |
 | Tooling | Converter and Python dependencies moved to transformers 5; web UI dependency updates (see "Dependency updates") |
 | CI | GitHub Actions are disabled here. The branch is tested on gfx1201 + gfx1200 (ROCm 10.1) only. The NVIDIA CUDA build (12.8.1) compiles, but nothing has been run on an NVIDIA card, and Metal and Vulkan are not built; TheTom's CI and test gates do not run on it |
