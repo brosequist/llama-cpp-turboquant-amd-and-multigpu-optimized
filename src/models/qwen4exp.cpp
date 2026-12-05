@@ -1748,7 +1748,12 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
 
     // snapshot the history first, so a token cannot read an earlier token of this same ubatch
     // the snapshot is always n_gram - 1 long and EOS-padded at the front: prev() puts the most recent token last
-    std::unordered_map<llama_seq_id, std::vector<llama_token>> snap;
+    // pos0 is the position the history ends at: the first position of the sequence in this ubatch
+    struct ple_snap {
+        llama_pos                pos0;
+        std::vector<llama_token> toks;
+    };
+    std::unordered_map<llama_seq_id, ple_snap> snap;
     for (int64_t i = 0; i < n_tokens; ++i) {
         const llama_seq_id seq = ubatch->seq_id[i][0];
         if (snap.count(seq)) {
@@ -1764,14 +1769,15 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
 
         std::vector<llama_token> padded(n_gram - 1, (llama_token) eos);
         std::copy(h.toks.end() - n_use, h.toks.end(), padded.end() - n_use);
-        snap[seq] = std::move(padded);
+        snap[seq] = { ubatch->pos[i], std::move(padded) };
     }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         const llama_seq_id seq = ubatch->seq_id[i][0];
         const llama_pos    pos = ubatch->pos[i];
 
-        const auto & hist = snap[seq];
+        const auto & sn   = snap[seq];
+        const auto & hist = sn.toks;
 
         // predecessor s (1-based) of this token, EOS past a segment boundary
         auto prev = [&](int64_t s) -> int64_t {
@@ -1779,8 +1785,9 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
             if (j >= 0 && ubatch->seq_id[j][0] == seq && ubatch->pos[j] == pos - s) {
                 return tok_of(j);
             }
-            // s - i positions before this ubatch started, most recent last
-            const int64_t back = s - i;
+            // positions before this sequence's first token in the ubatch, most recent last
+            // (not s - i: with several sequences in the ubatch, i also counts the other sequences)
+            const int64_t back = s - (int64_t) (pos - sn.pos0);
             const int64_t k    = (int64_t) hist.size() - back;
             if (back > 0 && k >= 0 && k < (int64_t) hist.size() && pos - s >= 0) {
                 return hist[k];
