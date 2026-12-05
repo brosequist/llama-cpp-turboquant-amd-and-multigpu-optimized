@@ -229,6 +229,8 @@ struct llama_hparams {
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
+    // qwen4exp QSA: pool size of the persistent pooled indexer keys, 0 when the old per-ubatch pooling is used
+    uint32_t indexer_kpool     = 0;
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;
