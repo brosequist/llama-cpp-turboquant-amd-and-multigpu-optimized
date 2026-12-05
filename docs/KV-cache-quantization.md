@@ -120,6 +120,7 @@ disagree, the code wins and both need fixing in the same PR.
 | `GGML_CUDA_BATCHED_CPY` | unset | CUDA: `0` runs consecutive same-layout f32 CPYs as separate launches |
 | `GGML_CUDA_ADD_RMS_NORM` | unset | CUDA: `0` runs the residual ADD as its own kernel before RMS_NORM + MUL |
 | `GGML_CUDA_ROPE_Q8_FUSE` | unset | CUDA: `0` runs the K rope separately from the q8_0 KV cache write |
+| `GGML_CUDA_RMS_NORM_ROPE` | unset | CUDA: `0` runs the q/k RMS_NORM + MUL and the ROPE (and an f32/f16 KV cache write) as separate kernels instead of one (ggml-org #26767/#32500 port) |
 | `GGML_CUDA_MMVF_SMALL_BS` | unset | CUDA, RDNA4 only: `0` keeps the default mmvf block size for 65-128-row GEMVs |
 | `GGML_CUDA_MMVF_UNROLL` | unset | CUDA: `0` turns off the unrolled f32 loads in the mmvf inner loop |
 | `GGML_CUDA_GDN_ROWS` | unset | CUDA: a non-zero value uses the row-per-warp GATED_DELTA_NET kernel instead of the default column kernel (4 state columns per warp) |
