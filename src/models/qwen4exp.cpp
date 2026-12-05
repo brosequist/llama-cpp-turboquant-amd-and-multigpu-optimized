@@ -6,6 +6,11 @@
 #include <algorithm>
 #include <cinttypes>
 
+// a single-token row view is already contiguous, so skip the copy
+static ggml_tensor * qwen4exp_cont(ggml_context * ctx, ggml_tensor * t) {
+    return ggml_is_contiguous(t) ? t : ggml_cont(ctx, t);
+}
+
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
@@ -346,8 +351,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         // unscaled inject consumed by build_hc_combine, the last-layer get_rows) is unchanged.
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        lo      = ggml_cont(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0));
-        *inject = ggml_cont(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1],
+        lo      = qwen4exp_cont(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0));
+        *inject = qwen4exp_cont(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1],
                                                ggml_row_size(lo_inject->type, n_lo)));
         cb(*inject, "hc_inject", il);
     } else {
@@ -787,11 +792,11 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
         const int64_t n_qkv = qkvz->ne[0] - n_z;
         const int64_t nt    = qkvz->ne[1];
 
-        ggml_tensor * qkv_mixed = ggml_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_qkv, nt, qkvz->nb[1], 0));
+        ggml_tensor * qkv_mixed = qwen4exp_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_qkv, nt, qkvz->nb[1], 0));
         qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, n_qkv, n_seq_tokens, n_seqs);
         cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-        ggml_tensor * z = ggml_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_z, nt, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv)));
+        ggml_tensor * z = qwen4exp_cont(ctx0, ggml_view_2d(ctx0, qkvz, n_z, nt, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv)));
         cb(z, "z", il);
 
         return { qkv_mixed, z };
@@ -1221,8 +1226,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
         const int64_t nt = ba->ne[1];
-        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, nt, ba->nb[1], 0));
-        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, nt, ba->nb[1], ggml_row_size(ba->type, num_v_heads)));
+        beta  = qwen4exp_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, nt, ba->nb[1], 0));
+        alpha = qwen4exp_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, nt, ba->nb[1], ggml_row_size(ba->type, num_v_heads)));
     } else {
         beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
