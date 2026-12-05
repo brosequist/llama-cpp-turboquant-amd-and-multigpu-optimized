@@ -205,7 +205,12 @@ void ggml_cuda_mul_mat_q(
     int J_best        = 0;
     int nthreads_best = 0;
     // ncols_max as passed in mmq_args below: ne1 for dense, ne12 for MoE.
-    ggml_cuda_mmq_pick_J(src0->type, fallback, cc, smpbo, ids ? ne12 : ne1, J_best, nthreads_best);
+    // Each expert only sees ne12*n_expert_used/ne02 tokens on average. On RDNA3 and RDNA4 it is faster to pick the tile size against this value instead of ne12.
+    int64_t ncols_opt = ids ? ne12 : ne1;
+    if (ids && (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+        ncols_opt = (ne12*ids->ne[0] + ne02 - 1) / ne02;
+    }
+    ggml_cuda_mmq_pick_J(src0->type, fallback, cc, smpbo, ncols_opt, J_best, nthreads_best);
     const size_t src1_q8_1_padding = ggml_cuda_mmq_src1_padding(J_best, nthreads_best);
 
     if (!ids) {
