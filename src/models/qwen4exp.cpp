@@ -1212,10 +1212,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+    // the first add reads two strided views, so no slice is copied out first
+    auto slice_at = [&](int64_t i) {
+        return ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+    };
+    ggml_tensor * pooled_new = ggml_add(ctx0, slice_at(0), slice_at(1));
+    for (int64_t i = 2; i < kpool; ++i) {
+        pooled_new = ggml_add(ctx0, pooled_new, slice_at(i));
     }
     pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
@@ -1875,12 +1878,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
                 conv_input->nb[1], conv_input->nb[2],
                 ggml_row_size(conv_input->type, s_idx));
 
-        ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
-                state_cols * channels, n_seqs,
+        // same shape as the tail, so the copy reads the strided view directly (no intermediate cont, as in ggml-org #31443)
+        ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all,
+                state_cols, channels, n_seqs,
+                ggml_row_size(conv_states_all->type, state_cols),
                 conv_states_all->nb[1],
                 (slot * mem_size + kv_head) * row_size);
 
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, tail), dst));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
     }
 
     return conv_input;
@@ -1966,6 +1971,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
+    // [hc_dim, kern]: one transpose (and cast, the kernel keeps the file type) per layer, so each tap is a contiguous row
+    ggml_tensor * w_t = ggml_transpose(ctx0, model.layers[il].ple_conv1d);
+    w_t = w_t->type == GGML_TYPE_F32 ? ggml_cont(ctx0, w_t) : ggml_cast(ctx0, w_t, GGML_TYPE_F32);
+
     ggml_tensor * conv_out = nullptr;
     for (int64_t k = 0; k < kern; ++k) {
         // tap k reads (kern-1-k)*dilation positions back
@@ -1977,16 +1986,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
                                 padded->nb[1], padded->nb[2],
                                 ggml_row_size(padded->type, start))));
 
-        // column k of the [kern, hc_dim] kernel is one weight per channel
-        ggml_tensor * wk = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
-                        model.layers[il].ple_conv1d->nb[1],
-                        k * model.layers[il].ple_conv1d->nb[0]));
-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-        if (wk->type != GGML_TYPE_F32) {
-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
-        }
+        // tap k: one weight per channel
+        ggml_tensor * wk = ggml_view_1d(ctx0, w_t, hc_dim, k * w_t->nb[1]);
 
         ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
         conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
