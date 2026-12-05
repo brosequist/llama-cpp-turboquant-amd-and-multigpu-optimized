@@ -1759,12 +1759,11 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
             h.next_pos = ubatch->pos[i];
             h.toks.clear();
         }
-        if ((int64_t) h.toks.size() > n_gram - 1) {
-            h.toks.erase(h.toks.begin(), h.toks.end() - (n_gram - 1));
-        }
+        // only the last n_gram - 1 tokens feed the hash; the rest is slack for draft rollback
+        const int64_t n_use = std::min<int64_t>((int64_t) h.toks.size(), n_gram - 1);
 
         std::vector<llama_token> padded(n_gram - 1, (llama_token) eos);
-        std::copy(h.toks.begin(), h.toks.end(), padded.end() - (int64_t) h.toks.size());
+        std::copy(h.toks.end() - n_use, h.toks.end(), padded.end() - n_use);
         snap[seq] = std::move(padded);
     }
 
@@ -1816,8 +1815,10 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
 
         auto & h = mctx->get_ple_hist(seq);
         h.toks.push_back(tok_of(i));
-        if ((int64_t) h.toks.size() > n_gram - 1) {
-            h.toks.erase(h.toks.begin(), h.toks.end() - (n_gram - 1));
+        // keep slack past the window: a rewind of rejected drafts must not leave it short
+        const int64_t n_keep = n_gram - 1 + LLAMA_PLE_HIST_SLACK;
+        if ((int64_t) h.toks.size() > n_keep) {
+            h.toks.erase(h.toks.begin(), h.toks.end() - n_keep);
         }
         h.next_pos = pos + 1;
     }

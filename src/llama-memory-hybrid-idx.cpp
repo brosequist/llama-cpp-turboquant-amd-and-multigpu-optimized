@@ -421,7 +421,7 @@ void llama_memory_hybrid_idx::ple_hist_div(llama_seq_id seq_id, llama_pos p0, ll
 // sequence share one format:
 //   u32 n_entries
 //   n_entries * { i32 seq_id, i32 next_pos, u32 n_toks, i32 toks[n_toks] }
-// n_toks is at most ple_ngram_size - 1, so an entry is a handful of bytes.
+// n_toks is at most ple_ngram_size - 1 + LLAMA_PLE_HIST_SLACK, so an entry is a few hundred bytes.
 void llama_memory_hybrid_idx::ple_hist_state_write(llama_io_write_i & io, llama_seq_id seq_id) const {
     uint32_t n_entries = 0;
     for (const auto & it : ple_hist) {
@@ -471,9 +471,9 @@ void llama_memory_hybrid_idx::ple_hist_state_read(llama_io_read_i & io, llama_se
         io.read(&next_pos, sizeof(next_pos));
         io.read(&n_toks,   sizeof(n_toks));
 
-        // the window is never longer than ple_ngram_size - 1, so a larger count is a corrupt
-        // blob and would size an allocation from the file
-        if (n_toks > LLAMA_MAX_PLE_NGRAM - 1) {
+        // the window is never longer than ple_ngram_size - 1 plus the rollback slack, so a larger
+        // count is a corrupt blob and would size an allocation from the file
+        if (n_toks > LLAMA_MAX_PLE_NGRAM - 1 + LLAMA_PLE_HIST_SLACK) {
             throw std::runtime_error("qwen4exp PLE history: implausible token count in state blob");
         }
 
