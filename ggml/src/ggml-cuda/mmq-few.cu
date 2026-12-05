@@ -5,6 +5,8 @@
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
+#include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
@@ -728,7 +730,7 @@ static __global__ void mul_mat_q_few(
 // A second group of 16 columns spills registers with ROCm 7.2.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
 // the reduction over the warps
@@ -983,10 +985,49 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
     }
 }
 
+// IQ4_XS: the IQ4_NL values with a 6-bit scale per 32 values. The block is 136 bytes, so all loads are 4 byte aligned.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_xs(const char * x, const int4 * y, float (&sum)[8]) {
+    const block_iq4_xs * bx = (const block_iq4_xs *) __builtin_assume_aligned(x, 4);
+    const int   hdr  = get_int_b4(bx, 0); // d and scales_h
+    const int   sl   = get_int_b4(bx->scales_l, 0);
+    const float d    = __low2float(*(const half2 *) &hdr);
+    const int   sh   = hdr >> 16;
+
+    float sum_d[8] = {0.0f};
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int b[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int2 v = get_int_from_table_16(get_int_b4(bx->qs + 16*s, i), kvalues_iq4nl);
+            b[i + 0] = v.x;
+            b[i + 4] = v.y;
+        }
+        const int ls = (((sl >> 4*s) & 0x0F) | (((sh >> 2*s) & 0x03) << 4)) - 32;
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
+        mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]*ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
 template <ggml_type type, bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8]) {
     if constexpr (type == GGML_TYPE_IQ4_NL) {
         mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        mmq_few_wmma_vec_dot_iq4_xs<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
@@ -1172,7 +1213,11 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
 
 // Min. and max. number of src1 columns for RDNA3 and RDNA4, 0 if the type is not supported.
 // Below the min. MMVQ is faster, above the max. MMQ. Q8_0 would need more than 16 columns to beat MMQ.
+// IQ4_XS is not tuned yet: min. 0, only GGML_CUDA_MMQ_FEW turns it on.
 static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
+    if (type == GGML_TYPE_IQ4_XS) {
+        return make_int2(0, 16);
+    }
     if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201)
         switch (type) {
             case GGML_TYPE_Q4_K:   return make_int2(3, 16);
@@ -1229,6 +1274,9 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
             break;
         case GGML_TYPE_IQ4_NL:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_XS>(src0, src1, dst, src1_q.get(), stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA");
@@ -1314,14 +1362,30 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
+// GGML_CUDA_MMQ_FEW: unset = tuned min. columns, 0 = off, N = min. N columns (at least 2) for every WMMA type
+static int mmq_few_env() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_FEW");
+        return e == nullptr ? -1 : std::max(atoi(e), 0);
+    }();
+    return v;
+}
+
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
 static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return 0;
 #endif // GGML_CUDA_FORCE_CUBLAS
 
+    if (mmq_few_env() == 0) {
+        return 0;
+    }
+
     if (mmq_few_use_wmma(cc)) {
-        return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
+        if (has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K) {
+            return 0;
+        }
+        return mmq_few_env() > 0 ? std::max(mmq_few_env(), 2) : mmq_few_wmma_ncols_range(type, cc).x;
     }
 
     // NVIDIA Ampere to Blackwell
@@ -1369,8 +1433,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
             return false;
         }
-        // the decoders read whole 4 byte values from 16 byte aligned units, Q6_K values 2 bytes at a time
-        const int x_alignment = mmq_few_unaligned(src0->type, 1) ? 2 : 16;
+        // the decoders read whole 4 byte values from 16 byte aligned units, IQ4_XS from 4 byte aligned units, Q6_K values 2 bytes at a time
+        const int x_alignment = mmq_few_unaligned(src0->type, 1) ? (ggml_type_size(src0->type) % 4 == 0 ? 4 : 2) : 16;
         return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
     }
     // the row must hold a whole number of ring stages of the launched kernel

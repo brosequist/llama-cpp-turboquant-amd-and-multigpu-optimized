@@ -10359,6 +10359,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 5120));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));
+    // HIP few-row MMQ with WMMA: 2-4 columns (speculative verify batches) and a full group of 16, IQ4_XS only with GGML_CUDA_MMQ_FEW set
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        for (int64_t n : {2, 3, 4, 16}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, n, 5120, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 63, 3, 2048, {3, 2}, {2, 2}));
+    }
     // CUDA few-row MMQ for MUL_MAT_ID: more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
 
@@ -11503,6 +11510,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, m, 64, 512,
                     false, 1, 1, false, false, true, false, {1, 1}));
             }
+        }
+    }
+    // K = 4096: few-row MMQ can take these when the 2-4 token fusion is off (GGML_CUDA_MMVQ_FUSE_NCOLS=0, GGML_CUDA_MMQ_FEW=2)
+    for (ggml_type type : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K}) {
+        for (int64_t m : {2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, m, 64, 4096,
+                false, 1, 1, false, false, true, false, {1, 1}));
         }
     }
 

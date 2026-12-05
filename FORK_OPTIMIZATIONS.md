@@ -257,6 +257,7 @@ Every behaviour change below can be turned off at run time, which is how each on
 | Variable | Default | Effect |
 |---|---|---|
 | `GGML_CUDA_MMVQ_MOE_N1=0` | on | Single-token `MUL_MAT_ID` goes back to the generic mmvq kernel (RDNA4 only) |
+| `GGML_CUDA_MMQ_FEW=<n>` | tuned | Few-row MMQ (ggml-org #31533/#32224 port, plus IQ4_XS on RDNA WMMA): `0` turns it off, `n` uses it from n src1 columns for every WMMA type, IQ4_XS included (off by default until tuned). MUL_MAT only on AMD |
 | `GGML_CUDA_MOE_WEIGHTED_REDUCTION=0` | on | Disables the fused MoE weighted expert sum (#25952 and the decode-form matcher) |
 | `GGML_CUDA_MMVQ_FUSE_NCOLS=0` | on | Gate/up + GLU fusion stays single-token only (RDNA4 only) |
 | `GGML_CUDA_BATCHED_CPY=0` | on | Consecutive same-layout f32 CPYs run as separate launches again |
