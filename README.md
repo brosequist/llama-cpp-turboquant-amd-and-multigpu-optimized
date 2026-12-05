@@ -17,6 +17,8 @@
 >
 > **This default branch is the code in production** (currently `deploy/json-object`, deployed 2026-12-05 as `app-a84d698`); it is updated
 > after every deploy. Experiment branches are listed under "Branches" in FORK_OPTIMIZATIONS.md.
+> Qwen4-35B-A3B support and its performance port are on the experimental branches `exp/qwen4` and `exp/qwen4-kpool`
+> (not deployed; see "Branches").
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
