@@ -2133,6 +2133,7 @@ struct llama_model_qwen35 : public llama_model_base {
 
 
 class llm_graph_input_qsa;
+class llm_graph_input_kpool;
 
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -2168,19 +2169,34 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int * sections,
                             int   il);
 
-        // dense self-attention restricted to the cells that top_k names
+        // dense self-attention restricted to the cells that top_k names, or to the cells a ready mask keeps
+        // n_kv_max > 0 bounds the cells a mask row keeps, for the sparse flash attention
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * top_k,
+                        int64_t   n_kv_max,
                           float   kq_scale,
+                            int   il);
+
+        // [TAG_QSA_KPOOL] inputs shared by the QSA layers, see llama_memory_hybrid_idx::kpool_layout
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+
+        // [TAG_QSA_KPOOL] re-pool the new pools, score all pools and return the selection mask [n_kv, n_tokens/ns, 1, ns]
+        ggml_tensor * build_qsa_sel(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int * sections,
                             int   il);
 
         // the QSA cache layout inputs do not depend on the layer, only on its compress ratio,
