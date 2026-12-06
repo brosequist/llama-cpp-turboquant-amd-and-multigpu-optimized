@@ -1818,7 +1818,16 @@ static common_chat_params common_chat_params_init_inkling(const common_chat_temp
                                                           const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    // fork: the template has no enable_thinking, it reads reasoning_effort ("none" = 0.0); the server drops
+    // reasoning_effort "none" and sets enable_thinking = false instead, so pass "none" back when no effort is set
+    // (upstream keeps "none" through the template's reasoning_effort_levels, which the fork does not have)
+    std::optional<json> effort_ctx;
+    const bool has_effort = inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_effort");
+    if (!inputs.enable_thinking && !has_effort) {
+        effort_ctx = json{{"reasoning_effort", "none"}};
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, effort_ctx);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;

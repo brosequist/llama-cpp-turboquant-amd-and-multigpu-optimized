@@ -6676,6 +6676,33 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                                 render({ "a" }));
 }
 
+// Inkling 2: the thinking effort comes from reasoning_effort, enable_thinking = false maps to "none" (fork)
+static void test_inkling2_reasoning_effort() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling-2-Small.jinja");
+    auto render = [&](bool enable_thinking, const std::string & effort) {
+        common_chat_msg msg;
+        msg.role    = "user";
+        msg.content = "hi";
+        common_chat_templates_inputs inputs;
+        inputs.messages        = { msg };
+        inputs.enable_thinking = enable_thinking;
+        if (!effort.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    };
+    auto has = [](const std::string & prompt, const std::string & level) {
+        return prompt.find("Thinking effort level: " + level + "<|end_message|>") != std::string::npos;
+    };
+
+    assert_equals(true, has(render(true,  ""),     "0.9"));
+    assert_equals(true, has(render(false, ""),     "0"));
+    assert_equals(true, has(render(true,  "low"),  "0.2"));
+    assert_equals(true, has(render(false, "high"), "0.9"));
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -7401,6 +7428,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_template_generation_prompt();
         test_inkling2_media_blocks();
+        test_inkling2_reasoning_effort();
         test_reasoning_effort_caps();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
