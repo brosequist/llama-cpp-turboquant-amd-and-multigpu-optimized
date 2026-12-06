@@ -860,8 +860,21 @@ llama_memory_hybrid_idx::ple_history & llama_memory_hybrid_idx_context::get_ple_
 namespace {
 
 // the last padded pool is always unused
-uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+// power-of-two buckets (at least 64, at most the padded cache capacity), so a growing context changes the k-pool
+// input shapes only log2 times: a shape past its reserved size makes the scheduler reallocate and sync both GPUs
+uint32_t kpool_pad(uint32_t n_pool, uint32_t n_pool_max) {
+    const uint32_t need = GGML_PAD(n_pool + 1, 64u);
+    const uint32_t cap  = GGML_PAD(n_pool_max + 1, 64u);
+    uint32_t p = 64u;
+    while (p < need) {
+        p *= 2;
+    }
+    return std::max(need, std::min(p, cap));
+}
+
+uint32_t kpool_n_pool_max(const llama_memory_hybrid_idx * mem) {
+    const auto * idx = mem->get_mem_idx();
+    return idx->get_size() / mem->get_kpool() * idx->get_n_seq_max();
 }
 
 // rank of (pos, cell) in a sequence's sorted cells, or -1 when absent; cells sharing a position (M-RoPE images) have distinct ranks
@@ -990,7 +1003,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_new      = (uint32_t) st.new_pools.size();
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound      = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
-    st.n_new_g = std::max({n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    st.n_new_g = std::max({n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real, n_pool_max) - 1, n_pool_max})});
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -1000,7 +1013,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    return kpool_pad(kpool_cur().n_pool_ub, kpool_n_pool_max(mem));
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -1029,7 +1042,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const uint32_t n_new    = (uint32_t) st.new_pools.size();
     const uint32_t n_new_g  = st.n_new_g;
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub, kpool_n_pool_max(mem)));
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
