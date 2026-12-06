@@ -655,8 +655,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_tensor * tok_embd   = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
     cb(tok_embd, "mtp_tok_embd", il);
 
-    ggml_tensor * h_state = ggml_reshape_3d(ctx0, inp->h, n_embd, hc, n_tokens);
-    cb(h_state, "mtp_h_state", il);
+    ggml_tensor * h_state = inp->h; // [hc_dim, n_tokens]
 
     res->add_input(std::move(inp));
 
@@ -665,10 +664,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     auto * inp_attn = build_attn_inp_kv();
 
-    // grouped RMSNorm over the wide stream: normalise each hc stream, then scale the flattened
-    // [hc_dim] vector with the head's gamma, exactly as build_hc_mix does
+    // one RMSNorm over the whole hc*n_embd trunk residual, not per hc stream, as the vLLM and SGLang
+    // Qwen4 MTP do (ggml-org #33778); the gamma is stored as [hc_dim] already
     ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_state, hparams.f_norm_rms_eps);
-    h_norm = ggml_reshape_2d(ctx0, h_norm, hc_dim, n_tokens);
     ggml_tensor * hnorm_w = layer.nextn.hnorm;
     if (hnorm_w->type != h_norm->type && h_norm->type == GGML_TYPE_F32) {
         hnorm_w = ggml_cast(ctx0, hnorm_w, GGML_TYPE_F32);
