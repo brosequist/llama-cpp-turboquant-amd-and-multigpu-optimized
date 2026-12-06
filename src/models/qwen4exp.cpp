@@ -1752,6 +1752,13 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
+    // without this the default refused every reuse, so each qwen4exp ubatch rebuilt and re-allocated its graph;
+    // the rows only depend on n_tokens, the history is read from the memory context of the ubatch (upstream does the same)
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        return rows->ne[0] == (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens;
+    }
+
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
     const llama_model_qwen4exp & pmodel;
