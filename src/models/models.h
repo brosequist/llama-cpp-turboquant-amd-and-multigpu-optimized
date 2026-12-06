@@ -2333,6 +2333,9 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
 
+        // {n_rs_seq, ..., 0}, the rollback slot of each conv window, one input shared by the conv layers
+        ggml_tensor * conv_slot_rev = nullptr;
+
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,

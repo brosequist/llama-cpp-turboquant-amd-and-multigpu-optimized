@@ -1844,6 +1844,30 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
+// {K - 1, ..., 0}, K = n_rs_seq + 1: the rollback slot of each conv window, shared by the conv layers of a graph.
+// Its size does not depend on the ubatch, so one reserved graph covers every ubatch shape.
+class llm_graph_input_conv_slot_rev : public llm_graph_input_i {
+public:
+    llm_graph_input_conv_slot_rev() = default;
+    virtual ~llm_graph_input_conv_slot_rev() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        const int64_t K = slot_rev->ne[0];
+        std::vector<int32_t> data(K);
+        for (int64_t i = 0; i < K; ++i) {
+            data[i] = (int32_t) (K - 1 - i);
+        }
+        ggml_backend_tensor_set(slot_rev, data.data(), 0, K*sizeof(int32_t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return slot_rev->ne[0] == (int64_t) params.cparams.n_rs_seq + 1;
+    }
+
+    ggml_tensor * slot_rev = nullptr; // I32 [n_rs_seq + 1]
+};
+
 ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
@@ -1876,25 +1900,59 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
     const uint32_t mem_size = mctx_cur->get_size();
 
-    const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t n = conv_input->ne[0] - state_cols; // n_seq_tokens
 
-    for (int64_t slot = 0; slot < n_slots; ++slot) {
-        const int64_t s_idx = std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
-
+    if (cparams.n_rs_seq == 0) {
         ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
                 state_cols, channels, n_seqs,
                 conv_input->nb[1], conv_input->nb[2],
-                ggml_row_size(conv_input->type, s_idx));
+                ggml_row_size(conv_input->type, n));
 
         // same shape as the tail, so the copy reads the strided view directly (no intermediate cont, as in ggml-org #31443)
         ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all,
                 state_cols, channels, n_seqs,
                 ggml_row_size(conv_states_all->type, state_cols),
                 conv_states_all->nb[1],
-                (slot * mem_size + kv_head) * row_size);
+                kv_head * row_size);
 
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+
+        return conv_input;
     }
+
+    // all rollback slots in one set_rows instead of one strided copy per slot (ggml-org #31660, ggml-org 040ce199a).
+    // A rollback of k tokens reads slot k and the GDN snapshots exist for k < n only, so the slots from n on are
+    // left unwritten, as in build_recurrent_attn.
+    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t Kw = std::min(n, K);
+
+    if (conv_slot_rev == nullptr) {
+        auto slot_inp = std::make_unique<llm_graph_input_conv_slot_rev>();
+        slot_inp->slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, K);
+        ggml_set_input(slot_inp->slot_rev);
+        ggml_set_name(slot_inp->slot_rev, "conv_slot_rev");
+        conv_slot_rev = slot_inp->slot_rev;
+        res->add_input(std::move(slot_inp));
+    }
+    ggml_tensor * slot_order = ggml_view_1d(ctx0, conv_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+
+    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
+    // consecutive windows start one element apart, so they overlap. The fork's ggml checks a view against its
+    // source with the size of a contiguous tensor of the view's shape (ggml-org bbb02c93e is not ported), so the
+    // view is created with one window and widened after that check, as upstream did before bbb02c93e.
+    ggml_tensor * windows = ggml_view_4d(ctx0, conv_input,
+            state_cols, 1, channels, n_seqs,
+            ggml_element_size(conv_input), conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, n - (Kw - 1)));
+    windows->ne[1] = Kw;
+
+    // [state_cols, slot, channel, seq] view of the cells of this ubatch
+    ggml_tensor * slots = ggml_view_4d(ctx0, conv_states_all,
+            state_cols, K, channels, n_seqs,
+            (size_t) mem_size * row_size, ggml_row_size(conv_states_all->type, state_cols), row_size,
+            kv_head * row_size);
+
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
 
     return conv_input;
 }
