@@ -66,6 +66,8 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     // share the physical weights, each cache slot keeps its own KV and conv state
     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
         layers[il] = layers[layer_phys(il)];
+        // fork: the KV and conv state of a loop slot are allocated on dev_layer(il), keep them with the weights
+        GGML_ASSERT(dev_layer(il) == dev_layer(layer_phys(il)));
     }
 }
 

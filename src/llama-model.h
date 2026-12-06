@@ -784,6 +784,12 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // fork: the layers the device split is computed over, and the layer whose device a cache slot il takes
+    // (inkling2_loop: the slots after the physical layers repeat the loop core and hold no weights of their own,
+    //  so the split covers the physical layers only and each loop slot follows its physical layer)
+    virtual int n_layer_split()       const { return hparams.n_layer_all; }
+    virtual int layer_split(int il)   const { return il; }
+
 protected:
     llama_model_params params;
 

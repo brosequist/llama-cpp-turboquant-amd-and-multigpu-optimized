@@ -1996,6 +1996,10 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
 
+    // fork: split the devices over the physical layers, a loop slot sits on the device of its weights
+    int n_layer_split()     const override { return n_phys; }
+    int layer_split(int il) const override { return layer_phys(il); }
+
     int      n_phys     = 0;
     uint32_t core_start = 0;
     uint32_t core_end   = 0;
