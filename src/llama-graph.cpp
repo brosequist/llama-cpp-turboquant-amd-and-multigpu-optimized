@@ -2270,6 +2270,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cur = ggml_silu(ctx0, cur);
                 cb(cur, "ffn_moe_silu", il);
             } break;
+        case LLM_FFN_SITU:
+            {
+                // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+                GGML_ASSERT(has_gate);
+                const float beta = hparams.situ_beta;
+                const float lb   = hparams.situ_linear_beta;
+
+                ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                if (lb > 0.0f) {
+                    up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                }
+                cur = ggml_mul(ctx0, act, up);
+                cb(cur, "ffn_moe_situ", il);
+            } break;
         case LLM_FFN_GELU:
             if (has_gate) {
                 cur = ggml_geglu_split(ctx0, cur, up);
@@ -2682,8 +2697,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // the indexed bias on the FA node itself, before the turbo inverse WHT below
         if (bias_table) {
             ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
-            auto * dev = model.dev_layer(il);
-            if ((!cparams.offload_kqv && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) || !ggml_backend_dev_supports_op(dev, cur)) {
+            // fork: the graph context has no model, so the device is taken from the K cache buffer, which is where
+            // the attention runs (the layer device, or the CPU without offload_kqv)
+            const ggml_tensor * k_root = k;
+            while (k_root->buffer == nullptr && k_root->view_src != nullptr) {
+                k_root = k_root->view_src;
+            }
+            ggml_backend_dev_t dev = k_root->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k_root->buffer)) : nullptr;
+            if (dev == nullptr || !ggml_backend_dev_supports_op(dev, cur)) {
                 // Keep ordinary flash attention on the layer device.
                 ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
                 cur->src[3] = dense_bias_mask();

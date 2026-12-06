@@ -103,6 +103,13 @@ struct llama_hparams {
 
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
+
+    // SiTU MoE activation (Kimi-K3, Inkling 2): beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+    float    situ_beta            = 0.0f;
+    float    situ_linear_beta     = 0.0f;
+
+    // block attention residuals (Kimi-K3, Inkling 2): layers per residual block
+    uint32_t attn_res_block_size  = 0;
     bool     expert_weights_norm  = false;
     float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
     bool     expert_router_f32    = false;   // compute the router logits in F32
