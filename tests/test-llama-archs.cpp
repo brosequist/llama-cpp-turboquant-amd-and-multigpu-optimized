@@ -286,7 +286,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
         ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(4));
-        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,   uint32_t(16));
+        // larger than the K/V view (n_ctx 128, padded to 256): covers the bias table truncated to n_kv bins
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,   uint32_t(512));
         ms.add_kv(LLM_KV_ATTENTION_QK_CLIP,           0.25f);
         ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,     0.1f);
         ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,   uint32_t(4));

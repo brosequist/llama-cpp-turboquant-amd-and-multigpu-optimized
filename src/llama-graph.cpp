@@ -1310,11 +1310,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     const auto * attn_ctx = mctx->get_attn();
 
     if (self_rel_pos && self_rel_pos->buffer) {
-        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent, extent_model);
     }
 
     if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa, extent_swa_model);
     }
 }
 
@@ -1323,6 +1323,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     const auto * attn_ctx = mctx->get_attn();
 
+    // the effective extents depend on n_kv only, which the checks below cover
     res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
 
@@ -2712,6 +2713,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 k_root = k_root->view_src;
             }
             ggml_backend_dev_t dev = k_root->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k_root->buffer)) : nullptr;
+            if (dev == nullptr && k_root->buffer && ggml_backend_buffer_is_host(k_root->buffer)) {
+                // the plain host buffer type has no device: the attention runs on the CPU backend
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
             if (dev == nullptr || !ggml_backend_dev_supports_op(dev, cur)) {
                 // Keep ordinary flash attention on the layer device.
                 ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
@@ -3884,7 +3889,15 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
     }
 
-    auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
+    // fork: the bias tables only need the distances that fit in the K/V view, so they stop at min(extent, n_kv);
+    // a distance of n_kv or more needs a gap in the positions of a sequence, see set_input_relative_pos()
+    const uint32_t n_kv     = attn_ctx->get_base()->get_n_kv();
+    const uint32_t n_kv_swa = attn_ctx->get_swa()->get_n_kv();
+    const uint32_t extent_eff     = std::max<uint32_t>(1, std::min(extent,     n_kv));
+    const uint32_t extent_swa_eff = std::max<uint32_t>(1, std::min(extent_swa, n_kv_swa));
+
+    auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur,
+            extent_eff, extent_swa_eff, extent, extent_swa);
 
     inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos);

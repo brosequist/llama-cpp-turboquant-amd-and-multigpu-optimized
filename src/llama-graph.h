@@ -727,10 +727,14 @@ public:
             std::unique_ptr<llm_graph_input_rs>          inp_rs,
             const llama_memory_hybrid_iswa_context *     mctx,
             uint32_t extent,
-            uint32_t extent_swa) :
+            uint32_t extent_swa,
+            uint32_t extent_model,
+            uint32_t extent_swa_model) :
         llm_graph_input_mem_hybrid_iswa(cparams, std::move(inp_attn), std::move(inp_rs), mctx),
         extent(extent),
-        extent_swa(extent_swa) { }
+        extent_swa(extent_swa),
+        extent_model(extent_model),
+        extent_swa_model(extent_swa_model) { }
     virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -741,8 +745,13 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // the bins of the bias tables of this graph: min(model extent, n_kv); bin `extent` is the zero bias
     const uint32_t extent;
     const uint32_t extent_swa;
+
+    // the extents of the model
+    const uint32_t extent_model;
+    const uint32_t extent_swa_model;
 };
 
 class llm_graph_input_sampling : public llm_graph_input_i {

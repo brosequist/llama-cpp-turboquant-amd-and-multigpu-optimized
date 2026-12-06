@@ -2611,15 +2611,30 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
     }
 }
 
-void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+// extent: the number of bins of the graph's bias table (bin `extent` is the zero bias), extent_model: the model's extent
+// fork: the graph builds the table only up to min(extent_model, n_kv) bins. A sequence with contiguous positions never
+// has a distance of n_kv or more, so this is exact; a gap in the positions (e.g. a partial seq_rm without a shift) that
+// puts a distance in [extent, extent_model) loses its learned bias, which is reported once
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t extent_model) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(extent <= extent_model);
     const int64_t n_kv = dst->ne[0];
     std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+    bool truncated = false;
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
         for (int64_t j = 0; j < n_kv; ++j) {
             const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
+            truncated |= distance >= extent && distance < extent_model;
             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+        }
+    }
+    if (truncated) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: a relative distance of %u or more within the model extent %u was clamped to the zero bias "
+                    "(the positions of a sequence have a gap)\n", __func__, extent, extent_model);
         }
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
@@ -3648,8 +3663,8 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
     kv->set_input_pos_bucket(dst, ubatch);
 }
 
-void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    kv->set_input_relative_pos(dst, ubatch, extent);
+void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t extent_model) const {
+    kv->set_input_relative_pos(dst, ubatch, extent, extent_model);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

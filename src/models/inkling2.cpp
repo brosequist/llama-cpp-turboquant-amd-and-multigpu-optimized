@@ -407,10 +407,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        // fork: the table stops at min(extent, n_kv) bins plus the zero bin, see build_inp_mem_hybrid_iswa_rel()
+        ggml_tensor * rel_bias = layer.attn_rel_bias;
+        const int64_t n_bins   = is_swa ? inp->extent_swa : inp->extent;
+        if (n_bins < rel_bias->ne[1]) {
+            rel_bias = ggml_view_2d(ctx0, rel_bias, rel_bias->ne[0], n_bins, rel_bias->nb[1], 0);
+        }
+        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, rel_bias, 0, 1, 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        // in place: the table is the largest tensor of the layer at long context, keep one copy of it alive
+        table = ggml_sub_inplace(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
