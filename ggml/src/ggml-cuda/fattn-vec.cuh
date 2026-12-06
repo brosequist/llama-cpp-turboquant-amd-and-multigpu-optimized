@@ -25,7 +25,7 @@ static constexpr __device__ bool ggml_cuda_fattn_vec_blk_available() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
+template<int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool indexed_bias = false> // D == head size
 // minBlocksPerSM=1 matches upstream plain f16 decode (poolside board). minBlocks=2 was a
 // turbo-path occupancy nudge that can regress f16/f16 TG on GB10 (~1% decode).
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
@@ -50,7 +50,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const fattn_indexed_bias bias) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -72,7 +73,7 @@ static __global__ void flash_attn_ext_vec(
                   nb11, nb12, nb13,
                   nb21, nb22, nb23,
                   ne31, ne32, ne33,
-                  nb31, nb32, nb33);
+                  nb31, nb32, nb33, bias);
         NO_DEVICE_CODE;
         return;
     }
@@ -170,6 +171,10 @@ static __global__ void flash_attn_ext_vec(
 
     // The host only batches heads (ncols2 > 1) when max_bias == 0, so the slope is per block.
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
+
+    // indexed bias (ggml-org 2a335259c): decode only, one query and one head per block
+    static_assert(!indexed_bias || (ncols1 == 1 && ncols2 == 1), "the indexed bias needs ncols1 == ncols2 == 1");
+    const fattn_indexed_bias head_bias = indexed_bias ? bias.for_head(int64_t(sequence)*int64_t(ne01.z), head0) : bias;
 
     static_assert(D % (2*WARP_SIZE) == 0, "D not divisible by 2*WARP_SIZE == 64.");
     constexpr int nwarps = nthreads / WARP_SIZE;
@@ -398,7 +403,7 @@ static __global__ void flash_attn_ext_vec(
                 load_fattn_vec_K_blk<type_K>(K + i_KQ*nb11, threadIdx.x % nthreads_KQ, K_q, K_d);
 #pragma unroll
                 for (int jt = 0; jt < ncols1; ++jt) {
-                    K_mask[jt] = mask && (ncols1 == 1 || ic0 + jt < int(ne01.z)) ? slope*__half2float(maskh[jt*ne11 + i_KQ]) : 0.0f;
+                    K_mask[jt] = !indexed_bias && mask && (ncols1 == 1 || ic0 + jt < int(ne01.z)) ? slope*__half2float(maskh[jt*ne11 + i_KQ]) : 0.0f;
                 }
             }
 
@@ -457,13 +462,17 @@ static __global__ void flash_attn_ext_vec(
                     sum = logit_softcap*tanhf(sum);
                 }
 
-                if constexpr (KQ_blk) {
+                if constexpr (indexed_bias) {
+                    // the mask and the bias are added per key after the loop, see below
+                } else if constexpr (KQ_blk) {
                     sum += K_mask[j/ncols2];
                 } else if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
                     sum += slope*__half2float(maskh[(j/ncols2)*ne11 + i_KQ]);
                 }
 
-                KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                if constexpr (!indexed_bias) {
+                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                }
 
                 if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
                     KQ_reg[j] = sum;
@@ -473,8 +482,14 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
+            if constexpr (indexed_bias) {
+                // this thread holds the KQ value of key k_VKQ_0 + tid (maskh points at key k_VKQ_0)
+                const float m = head_bias.add(__half2float(maskh[tid]), ic0, k_VKQ_0 + tid);
+                KQ_reg[j] += slope*m;
+                KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+            }
 #pragma unroll
-            for (int offset = nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
+            for (int offset = indexed_bias ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], __shfl_xor_sync(0xFFFFFFFF, KQ_max_new[j], offset, WARP_SIZE));
             }
             const float KQ_max_scale = __expf(KQ_max[j] - KQ_max_new[j]);
@@ -934,7 +949,7 @@ static __global__ void flash_attn_ext_vec(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, bias);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }
@@ -992,7 +1007,8 @@ void ggml_cuda_flash_attn_ext_vec_partial_case_impl(
         K->ne[0], K->ne[1], K->ne[2], K->ne[3], K->nb[1], K->nb[2], K->nb[3],
         V->nb[1], V->nb[2], V->nb[3],
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0);
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        fattn_indexed_bias{}); // the KV-stream partials never carry an indexed bias
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1021,6 +1037,14 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, ncols1, ncols2, type_K, type_V, use_logit_softcap>;
+    // indexed bias (ggml-org 2a335259c): decode, head sizes 64 and 128, no softcap (see ggml_cuda_get_best_fattn_kernel)
+    if constexpr (ncols1 == 1 && ncols2 == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
+        if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+            fattn_kernel = flash_attn_ext_vec<D, ncols1, ncols2, type_K, type_V, use_logit_softcap, true>;
+        }
+    } else {
+        GGML_ASSERT(!ggml_flash_attn_ext_has_indexed_bias(dst));
+    }
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
@@ -1052,6 +1076,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         // a mask with a head dimension is not shared by the Q heads of a K/V head
         const bool use_gqa_opt = GGML_CUDA_CC_IS_RDNA4(cc) && mask && mask->ne[2] == 1 && max_bias == 0.0f && logit_softcap == 0.0f &&
+            !ggml_flash_attn_ext_has_indexed_bias(dst) &&
             K->ne[1] % FATTN_KQ_STRIDE == 0;
 
         if (use_gqa_opt && gqa_ratio % 8 == 0) {
