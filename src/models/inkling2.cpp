@@ -19,7 +19,11 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED, hparams.n_vocab_unpadded);
 
     // MoE
-    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff_exp_l,      hparams.n_layer_all);
+    ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT,          n_expert_used_l, hparams.n_layer_all);
+    // fork: the scalars of the rest of the code (and the model saver, which writes no per-layer widths)
+    hparams.n_ff_exp      = n_ff_exp_l[0];
+    hparams.n_expert_used = n_expert_used_l[0];
 
     ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
     ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
@@ -57,15 +61,14 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     hparams.expert_weights_norm_eps = 1e-20f;
 
     // no RoPE, the relative-position bias carries the positions
-    hparams.rope_pattern.fill(false);
 
     // the convolution state keeps K, V, the attention output and the FFN output of the widest layer
     uint64_t n_channels_max = 0;
 
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         if (!hparams.n_head_kv(il) || hparams.n_head(il) % hparams.n_head_kv(il) ||
-            hparams.n_embd_head_k(il) != hparams.n_embd_head_v(il) || !hparams.n_expert_used(il) ||
-            hparams.n_expert_used(il) > hparams.n_expert || !hparams.n_ff_exp(il)) {
+            hparams.n_embd_head_k(il) != hparams.n_embd_head_v(il) || !n_expert_used_l[il] ||
+            n_expert_used_l[il] > hparams.n_expert || !n_ff_exp_l[il]) {
             throw std::runtime_error("inkling2: invalid attention or expert dimensions");
         }
 
@@ -106,7 +109,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         const int64_t n_head      = hparams.n_head(i);
         const int64_t n_head_kv   = hparams.n_head_kv(i);
         const int64_t n_embd_head = hparams.n_embd_head_k(i);
-        const int64_t n_ff_exp    = hparams.n_ff_exp(i);
+        const int64_t n_ff_exp    = n_ff_exp_l[i];
         const int64_t n_extent    = hparams.is_swa(i) ? hparams.n_swa : hparams.n_relative_extent;
 
         // attention
@@ -157,7 +160,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
@@ -248,6 +251,46 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     }
 
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+}
+
+// fork: write the last n_cols columns of conv_x into the recurrent state, one copy per rollback slot
+// (like llm_build_delta_net_base::build_conv_state, at byte offset offs of each cell row)
+void llama_model_inkling2::graph::build_conv_state_store(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+        ggml_tensor * conv_x,
+            int64_t   n_cols,
+             size_t   offs) {
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t n        = conv_x->ne[0] - n_cols; // n_seq_tokens
+    const int64_t channels = conv_x->ne[1];
+    const int64_t n_seqs   = conv_x->ne[2];
+
+    const size_t   row_size = s->nb[1];
+    const uint32_t kv_head  = mctx_cur->get_head();
+    const uint32_t mem_size = mctx_cur->get_size();
+
+    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+    // with n_rs_seq > 0 the last (n_rs_seq + 1) tokens of a sequence are in this ubatch (split_equal() n_keep_tail),
+    // slot k holds the window as of k tokens before the end; with n_rs_seq == 0 only slot 0 is written
+    const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+
+    for (int64_t t = 1; t <= K; ++t) {
+        const int64_t s_idx  = std::max<int64_t>(0, n - K + t);
+        const int64_t s_slot = K - t;
+
+        ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                n_cols, channels, n_seqs,
+                conv_x->nb[1], conv_x->nb[2],
+                ggml_row_size(conv_x->type, s_idx));
+
+        ggml_tensor * cell = ggml_view_2d(ctx0, s,
+                n_cols*channels, n_seqs,
+                row_size, (s_slot*mem_size + kv_head)*row_size + offs);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+    }
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
@@ -409,7 +452,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             layer.ffn_down_exps,
             layer.ffn_exp_probs_b,
             hparams.n_expert,
-            hparams.n_expert_used(il),
+            model.n_expert_used_l[il],
             LLM_FFN_SITU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
@@ -442,7 +485,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
-    ggml_prec_set_acc(cur, GGML_PREC_F32);
+    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -455,9 +498,13 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+
+    // fork: the graph builder expands the result itself
+    ggml_build_forward_expand(gf, cur);
 }
 
-llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_params & params) :
+        llm_graph_context(params), model(static_cast<const llama_model_inkling2 &>(model)) {
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;

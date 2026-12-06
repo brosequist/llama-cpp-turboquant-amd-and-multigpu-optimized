@@ -8255,7 +8255,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
             ggml_flash_attn_ext_add_sinks(out, s);
         }
         ggml_flash_attn_ext_add_indexed_bias(out, table, indices);
-        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
 
         return out;

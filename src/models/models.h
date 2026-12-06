@@ -1921,6 +1921,10 @@ struct llama_model_inkling2 : public llama_model_base {
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 
+    // fork: per-layer expert FFN width and used experts (the fork's hparams keep them as scalars)
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_l      = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_l = {};
+
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 
@@ -1932,7 +1936,7 @@ struct llama_model_inkling2 : public llama_model_base {
     };
 
     struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
+        graph(const llama_model & model, const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
@@ -1945,10 +1949,19 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
 
+        // fork: the store of the last n_cols columns of each sequence of conv_x [n_cols + n_seq_tokens, channels, n_seqs]
+        // into the recurrent state s at byte offset offs of each cell, with the (1 + n_rs_seq) rollback slots
+        // (ggml-org llm_graph_context::build_conv_state_store, 040ce199a)
+        void build_conv_state_store(llm_graph_input_rs * inp, ggml_tensor * s, ggml_tensor * conv_x, int64_t n_cols, size_t offs);
+
     protected:
+        // fork: the graph context has no model
+        const llama_model_inkling2 & model;
+
         // the helpers alone, a derived graph builds its own body
         struct no_build {};
-        graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
+        graph(const llama_model & model, const llm_graph_params & params, no_build) :
+            llm_graph_context(params), model(static_cast<const llama_model_inkling2 &>(model)) {}
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
@@ -1994,7 +2007,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     std::vector<loop_layer> loop_layers;
 
     struct graph : public llama_model_inkling2::graph {
-        graph(const llm_graph_params & params);
+        graph(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

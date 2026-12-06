@@ -33,8 +33,8 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
         hparams.n_head_arr[il]        = hparams.n_head_arr[p];
         hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
         hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];
-        hparams.n_ff_exp_arr[il]      = hparams.n_ff_exp_arr[p];
-        hparams.n_expert_used_arr[il] = hparams.n_expert_used_arr[p];
+        n_ff_exp_l[il]                = n_ff_exp_l[p];
+        n_expert_used_l[il]           = n_expert_used_l[p];
         hparams.is_swa_impl[il]       = hparams.is_swa_impl[p];
         hparams.is_recr_impl[il]      = hparams.is_recr_impl[p];
     }
@@ -70,10 +70,11 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_graph_params & params) :
+        llama_model_inkling2::graph(model, params, no_build{}) {
     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
     const int start = m.core_start;
     const int end   = m.core_end;
