@@ -686,10 +686,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     // fc_embedding @ e_norm + fc_hidden @ h_norm, applied to each stream independently.
     // Keeping the streams distinct here is the point of the hyper-connection residual:
     // pooling them before the projection would throw that away.
-    ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0);
+    ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0); // [2*n_embd, hc, n_tokens]
     cb(concat, "mtp_concat", il);
 
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
+    // one matmul over all hc*n_tokens rows: a 3D input runs as n_tokens matmuls of hc columns each (ggml-org #33702)
+    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj,
+            ggml_reshape_2d(ctx0, concat, 2 * n_embd, hc * n_tokens), layer.nextn.eh_proj_s);
+    res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
     ggml_tensor * inject = nullptr;
