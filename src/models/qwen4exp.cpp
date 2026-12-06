@@ -398,15 +398,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
 
-        // collapse the streams by their mean
-        mixed = ggml_view_2d(ctx0, gated, n_embd, nt,
-                ggml_row_size(gated->type, n_embd) * hc, 0);
-        mixed = ggml_cont(ctx0, mixed);
-        for (int64_t c = 1; c < hc; ++c) {
-            ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, nt,
+        // collapse the streams by their mean. The first add reads both stream views strided and writes a
+        // contiguous sum, so stream 0 needs no copy of its own (a strided cudaMemcpy2D per graph for nt > 1).
+        auto stream = [&](int64_t c) {
+            return ggml_view_2d(ctx0, gated, n_embd, nt,
                     ggml_row_size(gated->type, n_embd) * hc,
                     ggml_row_size(gated->type, n_embd) * c);
-            mixed = ggml_add(ctx0, mixed, s);
+        };
+        GGML_ASSERT(hc > 1);
+        mixed = ggml_add(ctx0, stream(0), stream(1));
+        for (int64_t c = 2; c < hc; ++c) {
+            mixed = ggml_add(ctx0, mixed, stream(c));
         }
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
