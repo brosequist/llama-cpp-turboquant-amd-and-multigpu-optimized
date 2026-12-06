@@ -1710,6 +1710,9 @@ class TextModel(ModelBase):
             res = "jina-v1-en"
         if chkhsh == "261dca7f7e13f3c2d223e219f9983a7587fb6fb33792ff438a0612c847964ff9":
             res = "a.x-4.0"
+        if chkhsh == "5635e1c8d621dff7b4825f41f2f97b6ceb39bcf2d5c541db28577080d6efd5e5":
+            # ref: https://huggingface.co/thinkingmachines/Inkling-2-Small
+            res = "inkling2"
 
         if res is None:
             logger.warning("\n")

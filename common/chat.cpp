@@ -1735,6 +1735,216 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
 
 // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
 // The ID contains both the function name and an incrementing counter
+// Inkling 1 and 2 (ported from common/parsers/inkling.cpp, ggml-org 4ddf2b947)
+
+static bool is_inkling_template(const std::string & src) {
+    return src.find("<|message_user|>") != std::string::npos &&
+           src.find("<|content_image|>") != std::string::npos;
+}
+
+// the template makes one message block per content part, but the media markers of the server come inside the text of a message
+// <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
+// mtmd opens the media block with <|content_image|>
+// fork: the prompt is one string here (no prompt parts), so the markers are found by their text
+static void inkling_split_media(std::string & prompt) {
+    const std::string TEXT      = "<|content_text|>";
+    const std::string END       = "<|end_message|>";
+    const std::string MEDIA_BEG = "<__media_";
+    const std::string MEDIA_END = "__>";
+
+    if (prompt.find(MEDIA_BEG) == std::string::npos) {
+        return;
+    }
+
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        const size_t text_pos = prompt.find(TEXT, pos);
+        if (text_pos == std::string::npos) {
+            break;
+        }
+        const size_t header_pos = prompt.rfind("<|message_", text_pos);
+        const size_t body_pos   = text_pos + TEXT.size();
+        const size_t end_pos    = prompt.find(END, body_pos);
+        if (header_pos == std::string::npos || header_pos < pos || end_pos == std::string::npos ||
+            prompt.find(MEDIA_BEG, body_pos) >= end_pos) {
+            out.append(prompt, pos, body_pos - pos);
+            pos = body_pos;
+            continue;
+        }
+
+        const std::string header = prompt.substr(header_pos, text_pos - header_pos);
+        const std::string body   = prompt.substr(body_pos, end_pos - body_pos);
+
+        // segments of the body: text, or one media marker
+        std::vector<std::pair<std::string, bool>> segs;
+        for (size_t i = 0; i < body.size();) {
+            const size_t beg = body.find(MEDIA_BEG, i);
+            const size_t end = beg == std::string::npos ? beg : body.find(MEDIA_END, beg + MEDIA_BEG.size());
+            if (beg == std::string::npos || end == std::string::npos) {
+                segs.push_back({ body.substr(i), false });
+                break;
+            }
+            if (beg > i) {
+                segs.push_back({ body.substr(i, beg - i), false });
+            }
+            segs.push_back({ body.substr(beg, end + MEDIA_END.size() - beg), true });
+            i = end + MEDIA_END.size();
+        }
+
+        out.append(prompt, pos, header_pos - pos);
+        for (size_t k = 0; k < segs.size(); k++) {
+            if (k > 0) {
+                out += END;
+            }
+            out += header;
+            if (!segs[k].second) {
+                out += TEXT;
+            }
+            out += segs[k].first;
+        }
+        out += END;
+        pos = end_pos + END.size();
+    }
+    out.append(prompt, pos, std::string::npos);
+    prompt = std::move(out);
+}
+
+// Inkling 1 and 2 - the assistant turn is a list of blocks, all closed by <|end_message|>:
+//   <|message_model|><|content_thinking|>...<|end_message|>
+//   <|message_model|><|content_text|>...<|end_message|>
+//   <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+static common_chat_params common_chat_params_init_inkling(const common_chat_template &          tmpl,
+                                                          const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    // fork: the template has no enable_thinking, it reads reasoning_effort ("none" = 0.0); the server drops
+    // reasoning_effort "none" and sets enable_thinking = false instead, so pass "none" back when no effort is set
+    // (upstream keeps "none" through the template's reasoning_effort_levels, which the fork does not have)
+    std::optional<json> effort_ctx;
+    const bool has_effort = inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_effort");
+    if (!inputs.enable_thinking && !has_effort) {
+        effort_ctx = json{{"reasoning_effort", "none"}};
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, effort_ctx);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking = true;
+
+    inkling_split_media(data.prompt);
+
+    const std::string HEADER    = "<|message_model|>";
+    const std::string THINK     = "<|content_thinking|>";
+    const std::string TEXT      = "<|content_text|>";
+    const std::string TOOL_JSON = "<|content_invoke_tool_json|>";
+    const std::string END       = "<|end_message|>";
+
+    data.preserved_tokens = { HEADER, THINK, TEXT, TOOL_JSON, END };
+
+    data.thinking_start_tag = THINK;
+    data.thinking_end_tags  = { END };
+
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_ASSISTANT, HEADER               },
+        { COMMON_CHAT_ROLE_USER,      "<|message_user|>"   },
+        { COMMON_CHAT_ROLE_SYSTEM,    "<|message_system|>" },
+        { COMMON_CHAT_ROLE_TOOL,      "<|message_tool|>"   },
+    };
+
+    if (inputs.has_continuation()) {
+        const auto & msg = inputs.continue_msg;
+
+        data.generation_prompt.clear();
+        if (!msg.reasoning_content.empty()) {
+            data.generation_prompt = HEADER + THINK + msg.reasoning_content;
+        }
+        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            if (!data.generation_prompt.empty()) {
+                data.generation_prompt += END;
+            }
+            data.generation_prompt += HEADER + TEXT + msg.render_content();
+        }
+
+        data.prompt += data.generation_prompt;
+    }
+
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto use_tools           = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto header = p.literal(HEADER);
+        auto end    = p.literal(END);
+
+        auto think    = p.literal(THINK);
+        auto thinking = p.rule("thinking", extract_reasoning ? think + p.reasoning(p.until(END)) + end :
+                                                               p.atomic(p.content(think)) + p.content(p.until(END) + end));
+        auto text     = p.rule("text", p.literal(TEXT) + p.content(p.until(END)) + end);
+
+        if (has_response_format) {
+            auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            return p.zero_or_more(header + thinking) + header + p.literal(TEXT) + response_format + end;
+        }
+
+        auto blocks = p.zero_or_more(header + (thinking | text));
+
+        if (!use_tools) {
+            return blocks;
+        }
+
+        auto tool_choice = p.choice();
+        size_t tool_index = 0;
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            std::string  name     = function.at("name");
+
+            auto open = p.tool_name(p.literal(name)) + p.literal(TOOL_JSON) + p.literal("{\"name\":" + json(name).dump() + ",\"args\":");
+            auto args = p.tool_args(p.json());
+
+            tool_choice |= p.rule("tool-" + std::to_string(tool_index++), p.tool(p.tool_open(open) + args + p.tool_close(p.literal("}")) + end));
+        });
+
+        // tool calls are the last blocks of the turn
+        auto calls      = inputs.parallel_tool_calls ? tool_choice + p.zero_or_more(header + tool_choice) : tool_choice;
+        auto tool_calls = header + p.trigger_rule("tool-calls", calls);
+
+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+            return blocks + tool_calls;
+        }
+
+        return blocks + p.optional(tool_calls);
+    });
+
+    data.parser = parser.save();
+
+    if (has_response_format || use_tools) {
+        data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            foreach_function(inputs.tools, [&](const json & tool) {
+                auto schema = tool.at("function").at("parameters");
+                builder.resolve_refs(schema);
+            });
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+
+        if (data.grammar_lazy) {
+            // a header followed by text and not by a content token is a tool call, the grammar starts at the name
+            data.grammar_triggers = {
+                { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|message_model\\|>([^<])" },
+            };
+            // Inkling 1: the first header is in the generation prompt, and a lazy grammar does not get the prompt.
+            // an output that starts with no content token is a tool call. not for a continuation, it starts with text
+            if (!inputs.has_continuation()) {
+                data.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL, "[^<]+" });
+            }
+        }
+    }
+
+    return data;
+}
+
 static common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &    tmpl,
                                                           const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -3386,6 +3596,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         src.find("<parameter=") != std::string::npos) {
         LOG_DBG("Using specialized template: Qwen3-Coder\n");
         return common_chat_params_init_qwen3_coder(tmpl, params);
+    }
+
+    // Inkling 1 and 2
+    if (is_inkling_template(src)) {
+        LOG_DBG("Using specialized template: Inkling\n");
+        return common_chat_params_init_inkling(tmpl, params);
     }
 
     return std::nullopt;
