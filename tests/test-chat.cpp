@@ -1062,6 +1062,7 @@ struct peg_test_case {
     common_chat_msg              expect;
     bool                         is_partial            = false;
     bool                         expect_reconstruction = false;
+    bool                         exact_whitespace      = false;
 };
 
 struct make_peg_parser {
@@ -1188,9 +1189,9 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     }
 
     if (!tc.is_partial) {
-        assert_msg_equals(tc.expect, parser.parse(tc.input, false), true);
+        assert_msg_equals(tc.expect, parser.parse(tc.input, false), !tc.exact_whitespace);
     }
-    assert_msg_equals(tc.expect, msg_accum, true);
+    assert_msg_equals(tc.expect, msg_accum, !tc.exact_whitespace);
 
     // Test grammar if present in params
     if (!parser.params_.grammar.empty()) {
@@ -1504,6 +1505,12 @@ class peg_test_builder {
 
     peg_test_builder & is_partial(bool val) {
         tc_.is_partial = val;
+        return *this;
+    }
+
+    // Compare the final message without stripping whitespace
+    peg_test_builder & exact_whitespace(bool val = true) {
+        tc_.exact_whitespace = val;
         return *this;
     }
 
@@ -2403,7 +2410,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({
                 run_in_terminal_tool
         })
-            .expect_content("Let me inspect the current directory.\n")
+            .expect_content("Let me inspect the current directory.")
+            .exact_whitespace()
             .expect_tool_calls({
                 { "run_in_terminal", R"({"command": "pwd"})", {} },
             })
@@ -2425,7 +2433,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 run_in_terminal_tool
         })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
-            .expect_content("Let me inspect the current directory.\n")
+            .expect_content("Let me inspect the current directory.")
+            .exact_whitespace()
             .expect_tool_calls({
                 { "run_in_terminal", R"({"command": "pwd"})", {} },
             })
@@ -2448,10 +2457,49 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 run_in_terminal_tool
         })
             .expect_reasoning("I should inspect the directory.")
-            .expect_content("Let me inspect it now.\n")
+            .expect_content("Let me inspect it now.")
+            .exact_whitespace()
             .expect_tool_calls({
                 { "run_in_terminal", R"({"command": "pwd"})", {} },
             })
+            .run();
+
+        // Content and reasoning stop before the template separators (ggml-org #30557)
+        tst.test(
+               "</think>\n\n"
+               "Let me check.\n\n"
+               "<tool_call>\n"
+               "<function=run_in_terminal>\n"
+               "<parameter=command>\n"
+               "pwd\n"
+               "</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ run_in_terminal_tool })
+            .expect_content("Let me check.")
+            .exact_whitespace()
+            .expect_tool_calls({
+                { "run_in_terminal", R"({"command": "pwd"})", {} },
+            })
+            .run();
+
+        tst.test("I need to think.\n</think>\n\nHello, world!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect_reasoning("I need to think.")
+            .expect_content("Hello, world!")
+            .exact_whitespace()
+            .run();
+
+        // A trailing partial delimiter on a complete input belongs to the content
+        tst.test("</think>\n\nHello, world!\n")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ run_in_terminal_tool })
+            .expect_content("Hello, world!\n")
+            .exact_whitespace()
             .run();
 
         // Continuation tests
@@ -2510,6 +2558,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
                 .messages({ user_start, assistant_todos, tool_result, user_continue })
                 .expect_reasoning("I need to run a terminal command.")
+                .exact_whitespace()
                 .expect_tool_calls({
                     { "run_in_terminal", R"({"command": "pwd"})", {} },
                 })
@@ -2534,7 +2583,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
                 .messages({ user_start, assistant_todos, tool_result, user_continue })
                 .expect_reasoning("I need to run a terminal command.")
-                .expect_content("Let me inspect the current directory.\n")
+                .expect_content("Let me inspect the current directory.")
+                .exact_whitespace()
                 .expect_tool_calls({
                     { "run_in_terminal", R"({"command": "pwd"})", {} },
                 })
@@ -2560,6 +2610,37 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 })
                 .run();
         }
+    }
+
+    {
+        // Qwen4: compact <think>...</think> layout, same parser as Qwen3.5
+        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
+
+        tst.test("I need to think.\n</think>Let me check.\n<tool_call>\n"
+                 "<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ run_in_terminal_tool })
+            .expect_reasoning("I need to think.")
+            .expect_content("Let me check.")
+            .exact_whitespace()
+            .expect_tool_calls({
+                { "run_in_terminal", R"({"command": "pwd"})", {} },
+            })
+            .run();
+
+        tst.test("I need to think.</think>Let me check.<tool_call>\n"
+                 "<function=run_in_terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ run_in_terminal_tool })
+            .expect_reasoning("I need to think.")
+            .expect_content("Let me check.")
+            .exact_whitespace()
+            .expect_tool_calls({
+                { "run_in_terminal", R"({"command": "pwd"})", {} },
+            })
+            .run();
     }
 
     {

@@ -1570,6 +1570,7 @@ struct ggml_backend_cuda_context {
         int64_t moe_weighted_reduction = 0; // MoE expert sums run as one kernel (both graph forms)
         int64_t batched_cpy   = 0;   // runs of same-layout f32 CPYs launched as one kernel
         int64_t add_rms_norm  = 0;   // residual ADD folded into the following RMS_NORM + MUL
+        int64_t rms_norm_mul_rope = 0; // RMS_NORM + MUL + ROPE (+ VIEW + SET_ROWS) launched as one kernel
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.

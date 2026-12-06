@@ -68,12 +68,16 @@ Any combination of `f32`/`f16`/`bf16`/`q8_0`/`q4_0`/`q4_1`/`iq4_nl`/`q5_0`/`q5_1
 | `GGML_CUDA_BATCHED_CPY` | unset | CUDA: `0` runs consecutive same-layout f32 CPYs as separate launches |
 | `GGML_CUDA_ADD_RMS_NORM` | unset | CUDA: `0` runs the residual ADD as its own kernel before RMS_NORM + MUL |
 | `GGML_CUDA_ROPE_Q8_FUSE` | unset | CUDA: `0` runs the K rope separately from the q8_0 KV cache write |
+| `GGML_CUDA_RMS_NORM_ROPE` | unset | CUDA: `0` runs the q/k RMS_NORM + MUL and the ROPE (and an f32/f16 KV cache write) as separate kernels instead of one (ggml-org #26767/#32500 port) |
 | `GGML_CUDA_MMVF_SMALL_BS` | unset | CUDA, RDNA4 only: `0` keeps the default mmvf block size for 65-128-row GEMVs |
 | `GGML_CUDA_MMVF_UNROLL` | unset | CUDA: `0` turns off the unrolled f32 loads in the mmvf inner loop |
-| `GGML_CUDA_GDN_LEGACY` | unset | CUDA: a non-zero value uses the column-per-thread GATED_DELTA_NET kernel instead of the row-per-warp one |
+| `GGML_CUDA_GDN_ROWS` | unset | CUDA: a non-zero value uses the row-per-warp GATED_DELTA_NET kernel instead of the default column kernel (4 state columns per warp) |
 | `LLAMA_MTP_DRAFT_VOCAB` | unset | MTP draft: keep only the first N rows of the draft output head, so the draft proposes token ids below N; the target still verifies every token |
 | `LLAMA_MTP_DRAFT_TYPE` | unset | MTP draft: requantize the kept output-head rows to this type (for example `q4_K`); only read when `LLAMA_MTP_DRAFT_VOCAB` trims the head |
 | `LLAMA_MTP_PROF` | unset | MTP draft: a non-zero value logs target decode and draft time per batch; adds stream syncs, for measurements only |
+| `LLAMA_QSA_KPOOL` | unset | qwen4exp QSA: `0` keeps the old indexer path, which pools every indexer key again on each ubatch, instead of the persistent pooled keys (ggml-org k-pool port). A turbo K cache always uses the old path |
+| `LLAMA_GRAPH_TIMING` | unset | `1` logs, when a context is freed, the host time spent per ubatch phase: graph builds vs reuses, build, scheduler alloc, set inputs, the sync before a reuse, and compute submission. Diagnostic only |
+| `LLAMA_PREFILL_RESERVE` | on | `0` stops reserving a rebuilt prefill graph's shape at full-context sizes when the scheduler is planned for another shape; without it, a prefill graph re-plans from its current sizes and, with several GPUs, every later ubatch with a longer context reallocates and synchronizes all of them |
 | `GGML_TQ_DP4A`              | unset   | CUDA: TQ decode kernel override for measurements: unset = per architecture (dp4a on NVIDIA, CDNA, RDNA2, RDNA3.0), `1`/`0` force dp4a/scalar. TQ3_1S ignores it on non-HIP builds |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Optional upstream attention rotation for K / V (TurboQuant manages its own rotation); needs a quantized type and a head dim that is a multiple of 64 |
 | `LLAMA_ATTN_ROT_K_NROT`     | `64`    | Rotation tile size for the optional upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |

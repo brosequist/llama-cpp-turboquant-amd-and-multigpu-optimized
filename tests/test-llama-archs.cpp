@@ -363,6 +363,117 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// decode the second half one token at a time plus 0-2 drafts, reject the drafts, compare with the full-batch logits
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref, bool gdn_replay) {
+    const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens    = tokens.size();
+    const uint32_t n_draft_max = 2;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_rs_seq        = n_draft_max;
+    ctx_params.gdn_replay      = gdn_replay;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+    for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
+        common_batch_add(batch, tokens[pos], pos, {0}, false);
+    }
+    if (llama_decode(lctx.get(), batch)) {
+        llama_batch_free(batch);
+        throw std::runtime_error("failed to decode batch");
+    }
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+        common_batch_clear(batch);
+        common_batch_add(batch, tokens[pos], pos, {0}, true);
+        const uint32_t n_draft = pos % (n_draft_max + 1);
+        for (uint32_t i = 1; i <= n_draft; i++) {
+            common_batch_add(batch, (tokens[pos] + i) % n_vocab, pos + i, {0}, true);
+        }
+        if (llama_decode(lctx.get(), batch)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+            // this arch cannot roll back partially
+            llama_batch_free(batch);
+            return -1.0;
+        }
+    }
+    llama_batch_free(batch);
+
+    return nmse(ref, logits);
+}
+
+// two sequences with the same tokens: prefill each alone, then continue both in shared batches; seq 1 must match the reference
+static double check_multi_seq(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens = tokens.size();
+    const uint32_t n_chunk  = 8;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 2*n_tokens;
+    ctx_params.n_seq_max       = 2;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+    for (llama_seq_id s = 0; s < 2; s++) {
+        common_batch_clear(batch);
+        for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
+            common_batch_add(batch, tokens[pos], pos, {s}, false);
+        }
+        if (llama_decode(lctx.get(), batch)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("failed to decode batch");
+        }
+    }
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    for (uint32_t p0 = n_tokens/2; p0 < n_tokens; p0 += n_chunk) {
+        const uint32_t p1 = std::min(n_tokens, p0 + n_chunk);
+        common_batch_clear(batch);
+        for (llama_seq_id s = 0; s < 2; s++) {
+            for (uint32_t pos = p0; pos < p1; pos++) {
+                common_batch_add(batch, tokens[pos], pos, {s}, s == 1);
+            }
+        }
+        if (llama_decode(lctx.get(), batch)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("failed to decode batch");
+        }
+        for (uint32_t pos = p0; pos < p1; pos++) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), (int32_t) (p1 - p0 + pos - p0));
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+        }
+    }
+    llama_batch_free(batch);
+
+    return nmse(ref, logits);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA4:
@@ -658,6 +769,33 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                         if (nmse_val > 1e-4) {
                             all_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+
+                        // per-sequence state must not leak between sequences that share a batch
+                        if (!encode && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+                            (llama_model_is_recurrent(model_and_ctx_dev.first.get()) || llama_model_is_hybrid(model_and_ctx_dev.first.get()))) {
+                            const double nmse_ms = check_multi_seq(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            fprintf(stderr, "%s: multi-seq nmse=%.2e\n", llm_arch_name(arch), nmse_ms);
+                            if (!(nmse_ms <= 1e-4)) {
+                                all_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m (multi-seq)";
+                            }
+                        }
+
+                        // recurrent state must roll back exactly when drafts are rejected (both rollback modes)
+                        if (!encode && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+                            (llama_model_is_recurrent(model_and_ctx_dev.first.get()) || llama_model_is_hybrid(model_and_ctx_dev.first.get()))) {
+                            for (bool replay : {false, true}) {
+                                const double nmse_rb = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev, replay);
+                                if (nmse_rb < 0.0) {
+                                    break;
+                                }
+                                fprintf(stderr, "%s: rollback (replay=%d) nmse=%.2e\n", llm_arch_name(arch), (int) replay, nmse_rb);
+                                if (!(nmse_rb <= 1e-4)) {
+                                    all_ok = false;
+                                    status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                            }
                         }
                     }
 

@@ -11,6 +11,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <array>
 #include <map>
 #include <vector>
 
@@ -266,6 +267,8 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    llm_graph_result * get_gf_res_prev();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -421,8 +424,12 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    llm_graph_result_ptr gf_res_prev;
+    // separate arenas give batches with and without outputs distinct CUDA graph cache keys (ggml-org #28549)
+    std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    // arena whose graph owns the current sched allocation, nullptr if none
+    llm_graph_result * gf_res_prev_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -434,6 +441,9 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // a graph_compute_async may still run; with pipeline parallelism the next ubatch then builds a new graph instead of reusing it
+    bool sched_pending = false;
 
     enum llama_decode_phase decode_phase =
         LLAMA_DECODE_PHASE_AUTOMATIC;
@@ -451,4 +461,15 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // LLAMA_PREFILL_RESERVE: before a rebuilt prefill graph is allocated, reserve its shape at full-context sizes, so the
+    // allocation fits as the context grows instead of re-planning (and syncing every GPU) on each ubatch.
+    // 0 = no worst-case prefill plan in the scheduler, 1 = planned for at most one output per sequence, 2 = for more outputs
+    bool    prefill_reserve = true;
+    int32_t prefill_reserved = 0;
+    int64_t gt_n_prefill_reserve = 0;
+
+    // LLAMA_GRAPH_TIMING=1: host time per ubatch phase, printed when the context is freed
+    bool    graph_timing = false;
+    int64_t gt_n_build = 0, gt_n_reuse = 0, gt_build_us = 0, gt_alloc_us = 0, gt_inputs_us = 0, gt_compute_us = 0, gt_sync_us = 0;
 };

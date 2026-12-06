@@ -1132,6 +1132,22 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
         "</tool_call>",
     };
 
+    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
+    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
+    // (ported from ggml-org #33626)
+    bool compact_think = false;
+    if (supports_reasoning) {
+        autoparser::generation_params probe;
+        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
+        probe.add_generation_prompt = true;
+        probe.enable_thinking       = false;
+        try {
+            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
+        } catch (const std::exception &) {
+            // a template that cannot render without thinking keeps the default layout
+        }
+    }
+
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
@@ -1144,6 +1160,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
+        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
     };
@@ -1158,9 +1175,9 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
         data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
+            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += "\n</think>\n\n";
+                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
@@ -1175,9 +1192,10 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
         auto reasoning = p.eps();
         if (supports_reasoning && extract_reasoning) {
+            // The templates strip the newline before </think>, so leave it out of the reasoning
             reasoning = p.optional("<think>" + p.space() +
-                                   p.reasoning(p.until_one_of({ "</think>", "<tool_call>" })) +
-                                   (p.literal("</think>") | p.peek(p.literal("<tool_call>"))));
+                                   p.reasoning(p.until_one_of({ "\n</think>", "</think>", "<tool_call>" })) +
+                                   (p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>"))));
         }
 
         // Response format parser
@@ -1241,8 +1259,14 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
             auto calls      = inputs.parallel_tool_calls ? tool_call_first + p.zero_or_more(tool_call) : tool_call_first;
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
 
+            // The templates separate content from the tool calls with one or two newlines, stop the content before them
+            std::vector<std::string> content_ends;
+            for (const std::string start : { "<tool_call>", "<function=" }) {
+                content_ends.insert(content_ends.end(), { "\n\n" + start, "\n" + start, start });
+            }
+
             return generation_prompt +
-                   (reasoning << p.content(p.until_one_of({ "<tool_call>", "<function=" })) << tool_calls);
+                   (reasoning << p.content(p.until_one_of(content_ends)) << tool_calls);
         }
 
         // Content only parser
@@ -3608,6 +3632,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.c_str());
 
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    if (!is_partial) {
+        flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+    }
     if (params.debug) {
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }

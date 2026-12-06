@@ -187,8 +187,13 @@ public:
     // llama_kv_cache specific API
     //
 
-    uint32_t get_size()     const;
-    uint32_t get_n_stream() const;
+    uint32_t get_size()      const;
+    uint32_t get_n_stream()  const;
+    uint32_t get_n_seq_max() const;
+
+    // stream that holds seq_id
+    uint32_t get_stream(llama_seq_id seq_id) const;
+
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;

@@ -9,6 +9,8 @@
 #define LLAMA_MAX_LAYERS  512
 #define LLAMA_MAX_EXPERTS 1024 // Kimi K3
 #define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
+// qwen4exp PLE history keeps this many extra tokens, so rejecting up to that many drafts still leaves a full window
+#define LLAMA_PLE_HIST_SLACK 64
 #define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
 
 enum llama_expert_gating_func_type {
@@ -229,6 +231,8 @@ struct llama_hparams {
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
+    // qwen4exp QSA: pool size of the persistent pooled indexer keys, 0 when the old per-ubatch pooling is used
+    uint32_t indexer_kpool     = 0;
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;

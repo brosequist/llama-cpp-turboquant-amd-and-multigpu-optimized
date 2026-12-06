@@ -82,6 +82,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/1,
 };
 
+static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+    /*.op               =*/LLM_FUSED_OP_TOP_K_MASK,
+    /*.name             =*/"fused top-k mask",
+    /*.n_tokens_per_seq =*/1,
+};
+
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT:
@@ -279,6 +285,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
 
+    // only the indexer models build this mask, skip the probe for the others
+    cparams.fused_top_k_mask = true;
+    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -318,6 +328,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        const char * LLAMA_PREFILL_RESERVE = getenv("LLAMA_PREFILL_RESERVE");
+        prefill_reserve = !LLAMA_PREFILL_RESERVE || atoi(LLAMA_PREFILL_RESERVE) != 0;
+
+        const char * LLAMA_GRAPH_TIMING = getenv("LLAMA_GRAPH_TIMING");
+        graph_timing = LLAMA_GRAPH_TIMING && atoi(LLAMA_GRAPH_TIMING) != 0;
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -797,6 +813,11 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (graph_timing && (gt_n_build + gt_n_reuse) > 0) {
+        LLAMA_LOG_INFO("%s: graph timing: %lld builds, %lld reuses, %lld prefill reserves | build %.1f ms, sched alloc %.1f ms, set inputs %.1f ms, reuse sync %.1f ms, compute submit %.1f ms\n", __func__,
+                (long long) gt_n_build, (long long) gt_n_reuse, (long long) gt_n_prefill_reserve, gt_build_us/1e3, gt_alloc_us/1e3, gt_inputs_us/1e3, gt_sync_us/1e3, gt_compute_us/1e3);
+    }
+
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -891,6 +912,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
         resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
         cparams.auto_fhc = false;
+    }
+
+    if (cparams.auto_ftkm) {
+        LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
+        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
+        cparams.auto_ftkm = false;
     }
 }
 
@@ -1030,7 +1057,12 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
 
     // Releasing the scheduler returns the only borrowed compute lease.
     sched.reset();
-    gf_res_prev->reset();
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_prev_active = nullptr;
 
     const size_t   old_kv_bytes       = arena.current_kv_bytes;
     const size_t   old_compute_offset = arena.current_compute_offset;
@@ -1120,6 +1152,7 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    prefill_reserved   = 0;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1140,8 +1173,11 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev.reset(new llm_graph_result(max_nodes));
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+    gf_res_prev_active = nullptr;
 
     const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
         model, (llama_moe_cache_mode) cparams.moe_cache_mode, cparams.moe_cache_budget_mib, backend_ptrs);
@@ -1442,6 +1478,7 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    sched_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1627,10 +1664,14 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
-        // reset the previous graph result to make sure that it won't be reused
-        // TODO: change the mctx->apply() to return information if a graph reserve is needed
-        //       reset the graph result only if the memory module did reset the scheduler
-        gf_res_prev->reset();
+        // reset the previous graph results to make sure that they won't be reused
+        // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+        for (auto & res : gf_res_prev) {
+            if (res) {
+                res->reset();
+            }
+        }
+        gf_res_prev_active = nullptr;
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1992,6 +2033,11 @@ void llama_context::set_embeddings(bool value) {
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
+    if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
+        // these flags change the graph shape
+        sched_need_reserve = true;
+    }
+
     cparams.embeddings_nextn        = value;
     cparams.embeddings_nextn_masked = masked;
 }
@@ -2196,35 +2242,70 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         }
     }
 
-    auto * res = gf_res_prev.get();
+    auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    // a new graph takes the next input copy of the scheduler, so it can start while the previous ubatch still computes
+    const bool reuse_blocks = cparams.pipeline_parallel && sched_pending;
+
+    // only the arena that owns the current sched allocation can be reused
+    if (!graph_reuse_disable && !reuse_blocks && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
         if (cparams.pipeline_parallel) {
+            const int64_t t0 = graph_timing ? ggml_time_us() : 0;
             ggml_backend_sched_synchronize(sched.get());
+            sched_pending = false;
+            if (graph_timing) {
+                gt_sync_us += ggml_time_us() - t0;
+            }
         }
 
         n_reused++;
+        gt_n_reuse++;
     } else {
+        // [TAG_PREFILL_RESERVE] a prefill graph allocated against a plan made for another shape re-plans from its own,
+        // current sizes; every later ubatch with a longer context then outgrows that plan and the scheduler reallocates
+        // and synchronizes every GPU again. Reserving the prefill shape at full-context sizes once keeps it fitting.
+        const bool is_prefill = mctx != nullptr && ubatch.n_tokens > 8 && gtype == ctx_type_to_graph_type(cparams.ctx_type);
+        if (!prefill_reserve || !is_prefill || kv_stream_phase_arena.configured) {
+            prefill_reserved = 0;
+        } else {
+            const uint32_t n_seqs = cparams.n_seq_max;
+            const int32_t  key    = n_outputs > (int32_t) n_seqs ? 2 : 1;
+            if (key != prefill_reserved) {
+                if (cparams.pipeline_parallel) {
+                    ggml_backend_sched_synchronize(sched.get());
+                    sched_pending = false;
+                }
+                auto full = memory->init_full();
+                const uint32_t n_tok = std::min(cparams.n_ctx, cparams.n_ubatch);
+                const uint32_t n_out = key == 2 ? std::min(n_tok, cparams.n_outputs_max) : n_seqs;
+                prefill_reserved = full && graph_reserve(n_tok, n_seqs, n_out, full.get()) ? key : 0;
+                gt_n_prefill_reserve++;
+            }
+        }
+
+        gf_res_prev_active = nullptr;
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t_build0 = graph_timing ? ggml_time_us() : 0;
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        const int64_t t_build1 = graph_timing ? ggml_time_us() : 0;
+        gt_build_us += t_build1 - t_build0;
+        gt_n_build++;
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -2237,19 +2318,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        if (graph_timing) {
+            gt_alloc_us += ggml_time_us() - t_build1;
+        }
+
+        gf_res_prev_active = res;
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t0 = graph_timing ? ggml_time_us() : 0;
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (graph_timing) {
+            gt_inputs_us += ggml_time_us() - t0;
+        }
     }
 
+    const int64_t t_comp0 = graph_timing ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (graph_timing) {
+        gt_compute_us += ggml_time_us() - t_comp0;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3286,6 +3378,14 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
+llm_graph_result * llama_context::get_gf_res_prev() {
+    auto & res = gf_res_prev[n_outputs > 0];
+    if (!res) {
+        res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+    }
+    return res.get();
+}
+
 ggml_cgraph * llama_context::graph_reserve(uint32_t                       n_tokens,
                                            uint32_t                       n_seqs,
                                            uint32_t                       n_outputs,
@@ -3304,8 +3404,13 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                       n_toke
 
     ggml_backend_sched_reset(sched.get());
 
-    // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
-    gf_res_prev->reset();
+    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_prev_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3393,6 +3498,7 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched) {
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    sched_pending = true;
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -4315,10 +4421,12 @@ void llama_context::opt_epoch_iter(ggml_opt_dataset_t               dataset,
                 break;
             }
 
-            auto * res = gf_res_prev.get();
+            auto * res = get_gf_res_prev();
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
+            // the optimizer graph is allocated outside sched, so the next decode must rebuild
+            gf_res_prev_active = nullptr;
             res->reset();
 
             auto * gf = model.build_graph(gparams);
