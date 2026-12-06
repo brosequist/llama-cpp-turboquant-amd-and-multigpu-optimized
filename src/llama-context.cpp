@@ -329,6 +329,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
 
+        const char * LLAMA_PREFILL_RESERVE = getenv("LLAMA_PREFILL_RESERVE");
+        prefill_reserve = !LLAMA_PREFILL_RESERVE || atoi(LLAMA_PREFILL_RESERVE) != 0;
+
         const char * LLAMA_GRAPH_TIMING = getenv("LLAMA_GRAPH_TIMING");
         graph_timing = LLAMA_GRAPH_TIMING && atoi(LLAMA_GRAPH_TIMING) != 0;
     }
@@ -811,8 +814,8 @@ llama_context::~llama_context() {
     synchronize();
 
     if (graph_timing && (gt_n_build + gt_n_reuse) > 0) {
-        LLAMA_LOG_INFO("%s: graph timing: %lld builds, %lld reuses | build %.1f ms, sched alloc %.1f ms, set inputs %.1f ms, reuse sync %.1f ms, compute submit %.1f ms\n", __func__,
-                (long long) gt_n_build, (long long) gt_n_reuse, gt_build_us/1e3, gt_alloc_us/1e3, gt_inputs_us/1e3, gt_sync_us/1e3, gt_compute_us/1e3);
+        LLAMA_LOG_INFO("%s: graph timing: %lld builds, %lld reuses, %lld prefill reserves | build %.1f ms, sched alloc %.1f ms, set inputs %.1f ms, reuse sync %.1f ms, compute submit %.1f ms\n", __func__,
+                (long long) gt_n_build, (long long) gt_n_reuse, (long long) gt_n_prefill_reserve, gt_build_us/1e3, gt_alloc_us/1e3, gt_inputs_us/1e3, gt_sync_us/1e3, gt_compute_us/1e3);
     }
 
     if (!model.hparams.no_alloc) {
@@ -1149,6 +1152,7 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    prefill_reserved   = 0;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -2267,6 +2271,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         n_reused++;
         gt_n_reuse++;
     } else {
+        // [TAG_PREFILL_RESERVE] a prefill graph allocated against a plan made for another shape re-plans from its own,
+        // current sizes; every later ubatch with a longer context then outgrows that plan and the scheduler reallocates
+        // and synchronizes every GPU again. Reserving the prefill shape at full-context sizes once keeps it fitting.
+        const bool is_prefill = mctx != nullptr && ubatch.n_tokens > 8 && gtype == ctx_type_to_graph_type(cparams.ctx_type);
+        if (!prefill_reserve || !is_prefill || kv_stream_phase_arena.configured) {
+            prefill_reserved = 0;
+        } else {
+            const uint32_t n_seqs = cparams.n_seq_max;
+            const int32_t  key    = n_outputs > (int32_t) n_seqs ? 2 : 1;
+            if (key != prefill_reserved) {
+                if (cparams.pipeline_parallel) {
+                    ggml_backend_sched_synchronize(sched.get());
+                    sched_pending = false;
+                }
+                auto full = memory->init_full();
+                const uint32_t n_tok = std::min(cparams.n_ctx, cparams.n_ubatch);
+                const uint32_t n_out = key == 2 ? std::min(n_tok, cparams.n_outputs_max) : n_seqs;
+                prefill_reserved = full && graph_reserve(n_tok, n_seqs, n_out, full.get()) ? key : 0;
+                gt_n_prefill_reserve++;
+            }
+        }
+
         gf_res_prev_active = nullptr;
         res->reset();
 
