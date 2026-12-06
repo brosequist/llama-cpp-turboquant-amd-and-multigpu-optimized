@@ -2693,7 +2693,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const int64_t n_vocab  = vocab.n_tokens();
     const bool    mtp_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.embd;
-    const int64_t n_embd   = mtp_embd ? hparams.n_embd_out() : hparams.n_embd_inp();
+    // DFlash drafts with per-layer ctx_mix inject the raw target features (embd rows without tokens)
+    const bool    raw_embd = hparams.dflash_inject_raw && batch_inp.embd && !batch_inp.token;
+    const int64_t n_embd   = mtp_embd ? hparams.n_embd_out() : raw_embd ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;

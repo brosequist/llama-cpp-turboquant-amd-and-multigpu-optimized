@@ -83,7 +83,13 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
 
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
+
+    // DSpark target features are indexed by layer visit, not by cache slot:
+    // visits run prelude, pass 0, pass 1, ..., coda, so a loop-pass visit v differs from its cache slot il
+    int visit = 0;
+
     for (int il = 0; il < start; ++il) {
+        res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
 
@@ -102,6 +108,7 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
+            res->t_layer_inp[visit++] = cur;
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
@@ -112,7 +119,9 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
     }
 
     for (int il = end; il < m.n_phys; ++il) {
+        res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
+    GGML_ASSERT(visit == n_layer);
     build_output(cur, blocks);
 }
