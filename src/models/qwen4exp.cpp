@@ -1916,7 +1916,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     auto it = rs_rows.find(conv_states_all);
     if (it == rs_rows.end()) {
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        // gdn_replay rolls the GDN state back by replaying ingredients and leaves rs_idx at 0, so the conv history
+        // (the GDN conv and the PLE conv) would read the optimistic group 0 that still holds the rejected drafts;
+        // read the group of the rollback depth instead, as llm_build_delta_net_base::build_conv_state does
+        ggml_tensor * conv_src = conv_states_all;
+        const uint32_t conv_rollback = mctx_cur->get_replay_len();
+        if (conv_rollback > 0) {
+            const uint32_t mem_size = mctx_cur->get_size();
+            GGML_ASSERT((uint32_t) conv_states_all->ne[1] >= (conv_rollback + 1) * mem_size);
+            conv_src = ggml_view_2d(ctx0, conv_states_all,
+                    conv_states_all->ne[0], mem_size,
+                    conv_states_all->nb[1],
+                    (size_t) conv_rollback * mem_size * conv_states_all->nb[1]);
+        }
+        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_src, row_total, n_seqs)).first;
     }
     ggml_tensor * rows = it->second;
 
