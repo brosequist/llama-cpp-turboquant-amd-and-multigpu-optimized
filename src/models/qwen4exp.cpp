@@ -601,8 +601,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 // [TAG_MTP_QSA] With the persistent k-pool (the default) the block runs QSA over its own indexer
 // cache and k-pool, as the trunk does and as upstream does; the draft memory is then
 // llama_memory_hybrid_idx holding the MTP block alone. Without the k-pool (a turbo K cache or
-// LLAMA_QSA_KPOOL=0) the block attends densely over a plain KV cache: QSA only prunes context
-// past the indexer budget, and the target verifies the drafts either way.
+// LLAMA_QSA_KPOOL=0), or with LLAMA_MTP_QSA=0, the block attends densely over a plain KV cache:
+// QSA only prunes context past the indexer budget, and the target verifies the drafts either way.
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
     graph(model, params, no_build_t{}) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "QWEN4EXP MTP requires n_layer_nextn > 0");

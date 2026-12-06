@@ -271,6 +271,7 @@ Every behaviour change below can be turned off at run time, which is how each on
 | `LLAMA_MTP_DRAFT_VOCAB=<rows>` | off | Keeps only the first rows of the MTP draft's output head (#31037 port); production uses 65536 |
 | `LLAMA_MTP_PROF=1` | off | Logs per-batch target decode vs MTP `process()` / draft time (adds syncs). Not in the TheTom PR |
 | `LLAMA_QSA_KPOOL=0` | on | qwen4exp QSA goes back to pooling every indexer key on each ubatch instead of the persistent pooled keys (k-pool port of ggml-org #29751 and follow-ups); the `draft-mtp` head then attends densely instead of running QSA over its own k-pool |
+| `LLAMA_MTP_QSA=0` | on | the qwen4exp `draft-mtp` head attends densely over a plain KV cache instead of running QSA over its own k-pool; the trunk is unchanged |
 | `LLAMA_GRAPH_TIMING=1` | off | Logs host time per ubatch phase (graph build, sched alloc, set inputs, reuse sync, compute submit) when the context is freed |
 | `LLAMA_PREFILL_RESERVE=0` | on | Prefill graphs no longer reserve their shape at full-context sizes; with two GPUs the scheduler then reallocates and syncs both on most prefill ubatches at long context |
 

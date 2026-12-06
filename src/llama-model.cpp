@@ -2493,11 +2493,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             {
                 // [TAG_MTP_QSA] with the persistent k-pool the qwen4exp MTP block runs QSA like the trunk (as upstream,
                 // ggml-org c061df198), so its context gets llama_memory_hybrid_idx holding the MTP block alone. Without
-                // the k-pool (a turbo K cache, LLAMA_QSA_KPOOL=0) it keeps the dense draft over a plain KV cache.
+                // the k-pool (a turbo K cache, LLAMA_QSA_KPOOL=0) it keeps the dense draft over a plain KV cache, and
+                // LLAMA_MTP_QSA=0 keeps the dense draft while the trunk keeps its k-pool (an A/B of the draft alone).
+                const char * env_mtp_qsa = getenv("LLAMA_MTP_QSA");
                 const bool mtp_qsa_qwen4exp =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_QWEN4EXP &&
                     hparams.indexer_head_size > 0 && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
-                    llama_memory_hybrid_idx::kpool_for(hparams, params.type_k) > 0;
+                    llama_memory_hybrid_idx::kpool_for(hparams, params.type_k) > 0 &&
+                    !(env_mtp_qsa != nullptr && atoi(env_mtp_qsa) == 0);
 
                 // The MTP head is dense-attention only on hybrid Qwen3-Next/3.5/3.6, so use a plain
                 // attention KV cache for the MTP context instead of the hybrid wrapper.
