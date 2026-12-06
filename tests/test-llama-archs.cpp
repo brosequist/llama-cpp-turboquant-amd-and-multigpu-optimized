@@ -6,12 +6,15 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "speculative.h"
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -879,6 +882,242 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
     return all_ok ? 0 : 1;
 }
 
+
+// fork: Inkling2 DSpark (ggml-org #32218 port) -- a random Inkling2-format DSpark drafter (dflash arch, per-layer
+// ctx_mix injection, rnn markov head with f_rnn, mask_embd block, bonus anchor) drafting for a random inkling2(_loop)
+// target; greedy speculative decoding must give the tokens of plain greedy decoding
+static std::string write_inkling2_dspark_drafter(const std::string & path, uint32_t n_embd, uint32_t n_vocab,
+        const std::vector<int32_t> & target_layers, size_t seed) {
+    const uint32_t n_layer = 2, n_head = 4, n_head_kv = 2, n_ff = 96, rank = 16, block_size = 4;
+    const uint32_t head = n_embd / n_head;
+    const int64_t  n_target = (int64_t) target_layers.size();
+
+    gguf_context_ptr gguf(gguf_init_empty());
+    const LLM_KV kv(LLM_ARCH_DFLASH);
+    gguf_set_val_str (gguf.get(), "general.architecture", "dflash");
+    gguf_set_val_str (gguf.get(), "tokenizer.ggml.model", "no_vocab");
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_VOCAB_SIZE).c_str(),                      n_vocab);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_CONTEXT_LENGTH).c_str(),                  128);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_EMBEDDING_LENGTH).c_str(),                n_embd);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_BLOCK_COUNT).c_str(),                     n_layer);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_FEED_FORWARD_LENGTH).c_str(),             n_ff);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_ATTENTION_HEAD_COUNT).c_str(),            n_head);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(),         n_head_kv);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_ATTENTION_KEY_LENGTH).c_str(),            head);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_ATTENTION_VALUE_LENGTH).c_str(),          head);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_ROPE_DIMENSION_COUNT).c_str(),            head);
+    gguf_set_val_f32 (gguf.get(), kv(LLM_KV_ROPE_FREQ_BASE).c_str(),                  10000.0f);
+    gguf_set_val_f32 (gguf.get(), kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS).c_str(),     1e-6f);
+    // a short window, so the SWA layer's block_uniform mask matters
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(),        6);
+    const bool pattern[2] = { true, false };
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, pattern, 2);
+    gguf_set_val_f32 (gguf.get(), kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING).c_str(),         30.0f);
+    gguf_set_val_u32 (gguf.get(), kv(LLM_KV_DFLASH_BLOCK_SIZE).c_str(),               block_size);
+    gguf_set_arr_data(gguf.get(), kv(LLM_KV_DFLASH_TARGET_LAYER_IDS).c_str(), GGUF_TYPE_INT32, target_layers.data(), target_layers.size());
+    gguf_set_val_u32 (gguf.get(), "tokenizer.ggml.mask_token_id",                     0);
+    gguf_set_val_bool(gguf.get(), "dflash.sample_from_anchor",                        false);
+    gguf_set_val_bool(gguf.get(), "dflash.has_confidence_head",                       false);
+    gguf_set_val_bool(gguf.get(), kv(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT).c_str(),       true);
+
+    ggml_init_params ip = { 64u*1024*1024, nullptr, false };
+    ggml_context_ptr ctx(ggml_init(ip));
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> dis(0.0f, 0.1f);
+
+    // kind: 0 = random, 1 = norm (around 1), 2 = mix (softmax-like, sums to 1)
+    const auto add = [&](const std::string & name, std::vector<int64_t> ne, int kind) {
+        ggml_tensor * t = ggml_new_tensor(ctx.get(), GGML_TYPE_F32, (int) ne.size(), ne.data());
+        ggml_set_name(t, name.c_str());
+        float * d = (float *) t->data;
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            d[i] = kind == 0 ? dis(gen) : kind == 1 ? 1.0f + dis(gen) : 1.0f/ggml_nelements(t) + 0.1f*dis(gen);
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+    add("token_embd_norm.weight", { n_embd }, 1);
+    add("output_norm.weight",     { n_embd }, 1);
+    add("markov_w1.weight",       { rank, n_vocab }, 0);
+    add("markov_w2.weight",       { rank, n_vocab }, 0);
+    add("markov_w2.bias",         { n_vocab }, 0);
+    add("joint_proj.weight",      { 2*n_embd + 2*rank, 3*rank }, 0);
+    add("joint_proj.bias",        { 3*rank }, 0);
+    add("markov_ctx_mix.weight",  { n_target }, 2);
+    add("markov_ctx_norm.weight", { n_embd }, 1);
+    add("mask_embd.weight",       { n_embd, block_size - 1 }, 0);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        add(b + "attn_norm.weight",       { n_embd }, 1);
+        add(b + "attn_q.weight",          { n_embd, head*n_head }, 0);
+        add(b + "attn_k.weight",          { n_embd, head*n_head_kv }, 0);
+        add(b + "attn_v.weight",          { n_embd, head*n_head_kv }, 0);
+        add(b + "attn_output.weight",     { head*n_head, n_embd }, 0);
+        add(b + "attn_q_norm.weight",     { head }, 1);
+        add(b + "attn_k_norm.weight",     { head }, 1);
+        add(b + "ffn_norm.weight",        { n_embd }, 1);
+        add(b + "ffn_gate.weight",        { n_embd, n_ff }, 0);
+        add(b + "ffn_up.weight",          { n_embd, n_ff }, 0);
+        add(b + "ffn_down.weight",        { n_ff, n_embd }, 0);
+        add(b + "ctx_mix.weight",         { n_target }, 2);
+        add(b + "ctx_norm.weight",        { n_embd }, 1);
+        add(b + "attn_k_ctx.weight",      { n_embd, head*n_head_kv }, 0);
+        add(b + "attn_v_ctx.weight",      { n_embd, head*n_head_kv }, 0);
+        add(b + "attn_k_ctx_norm.weight", { head }, 1);
+    }
+    if (!gguf_write_to_file(gguf.get(), path.c_str(), false)) {
+        throw std::runtime_error("failed to write the DSpark drafter");
+    }
+    return path;
+}
+
+static int argmax_row(const float * row, int n) {
+    return (int) (std::max_element(row, row + n) - row);
+}
+
+static int test_inkling2_dspark(const llm_arch arch, const size_t seed) {
+    const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
+    gguf_context_ptr gguf_tgt = get_gguf_ctx(arch, /*moe*/ true);
+    auto [model_tgt, ctx_ref] = get_model_and_ctx(gguf_tgt.get(), nullptr, seed, {});
+    const int32_t n_vocab   = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt.get()));
+    const int32_t n_layer_t = llama_model_n_layer(model_tgt.get());
+
+    // loop: prelude 0, core 1 (2 passes), coda 2 -> 4 visits; visit 2 is the second core pass (cache slot 3)
+    const std::vector<int32_t> taps = loop ? std::vector<int32_t>{ 0, 2, 3, n_layer_t } : std::vector<int32_t>{ 0, 1, 2, n_layer_t };
+    const std::string path = "test-llama-archs-dspark-" + std::string(llm_arch_name(arch)) + ".gguf";
+    write_inkling2_dspark_drafter(path, llama_model_n_embd(model_tgt.get()), n_vocab, taps, seed);
+
+    const int n_prompt = 20, n_gen = 40;
+    const std::vector<llama_token> prompt = get_tokens(n_prompt, n_vocab, seed + 1);
+
+    // reference: plain greedy decoding
+    std::vector<llama_token> ref;
+    {
+        llama_batch b = llama_batch_init(n_prompt, 0, 1);
+        for (int i = 0; i < n_prompt; ++i) {
+            common_batch_add(b, prompt[i], i, { 0 }, i == n_prompt - 1);
+        }
+        GGML_ASSERT(llama_decode(ctx_ref.get(), b) == 0);
+        llama_token t = argmax_row(llama_get_logits_ith(ctx_ref.get(), -1), n_vocab);
+        for (int i = 0; i < n_gen; ++i) {
+            ref.push_back(t);
+            common_batch_clear(b);
+            common_batch_add(b, t, n_prompt + i, { 0 }, true);
+            GGML_ASSERT(llama_decode(ctx_ref.get(), b) == 0);
+            t = argmax_row(llama_get_logits_ith(ctx_ref.get(), -1), n_vocab);
+        }
+        llama_batch_free(b);
+    }
+
+    // speculative: the drafter shares the target's embeddings and lm head through ctx_other
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 128; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_threads = 4; cp.n_threads_batch = 4;
+    llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), cp));
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    llama_model_ptr model_dft(llama_model_load_from_file(path.c_str(), mp));
+    std::remove(path.c_str());
+    if (!ctx_tgt || !model_dft) {
+        throw std::runtime_error("failed to load the DSpark drafter");
+    }
+    llama_context_params cpd = cp;
+    cpd.ctx_other = ctx_tgt.get();
+    llama_context_ptr ctx_dft(llama_init_from_model(model_dft.get(), cpd));
+    GGML_ASSERT(ctx_dft);
+
+    common_params_speculative sp;
+    sp.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+    sp.draft.n_max   = 3;
+    sp.draft.n_min   = 0;
+    sp.draft.p_min   = 0.0f;
+    sp.draft.ctx_tgt = ctx_tgt.get();
+    sp.draft.ctx_dft = ctx_dft.get();
+    common_speculative_ptr spec(common_speculative_init(sp, 1));
+    GGML_ASSERT(spec);
+
+    llama_tokens prompt_tgt(prompt.begin(), prompt.end() - 1);
+
+    llama_batch b = llama_batch_init(64, 0, 1);
+    for (int i = 0; i + 1 < n_prompt; ++i) {
+        common_batch_add(b, prompt[i], i, { 0 }, false);
+    }
+    GGML_ASSERT(llama_decode(ctx_tgt.get(), b) == 0);
+    GGML_ASSERT(common_speculative_process(spec.get(), b));
+    common_speculative_begin(spec.get(), 0, prompt_tgt);
+
+    llama_token id_last = prompt.back();
+    int n_past = n_prompt - 1;
+    std::vector<llama_token> out;
+    int n_drafted = 0, n_accepted = 0, n_rounds = 0;
+    std::vector<uint8_t> state;
+    llama_memory_t mem_tgt = llama_get_memory(ctx_tgt.get());
+    llama_memory_t mem_dft = llama_get_memory(ctx_dft.get());
+
+    while ((int) out.size() < n_gen) {
+        llama_tokens draft;
+        common_speculative_get_draft_params(spec.get(), 0) = { true, -1, n_past, id_last, &prompt_tgt, &draft };
+        common_speculative_draft(spec.get());
+        // drop the draft block from the draft cache, like the server
+        llama_memory_seq_rm(mem_dft, 0, n_past, -1);
+        n_drafted += (int) draft.size();
+        n_rounds++;
+
+        state.resize(llama_state_seq_get_size(ctx_tgt.get(), 0));
+        llama_state_seq_get_data(ctx_tgt.get(), state.data(), state.size(), 0);
+
+        common_batch_clear(b);
+        common_batch_add(b, id_last, n_past, { 0 }, true);
+        for (size_t i = 0; i < draft.size(); ++i) {
+            common_batch_add(b, draft[i], n_past + 1 + (int) i, { 0 }, true);
+        }
+        GGML_ASSERT(llama_decode(ctx_tgt.get(), b) == 0);
+
+        std::vector<llama_token> ids;
+        for (size_t i = 0; i <= draft.size(); ++i) {
+            const llama_token t = argmax_row(llama_get_logits_ith(ctx_tgt.get(), (int) i), n_vocab);
+            ids.push_back(t);
+            if (i == draft.size() || t != draft[i]) {
+                break;
+            }
+        }
+        const int n_acc = (int) ids.size() - 1;
+
+        if (n_acc < (int) draft.size()) {
+            // partial acceptance: restore the target (recurrent state) and replay the accepted part
+            llama_memory_seq_rm(mem_tgt, 0, -1, -1);
+            GGML_ASSERT(llama_state_seq_set_data(ctx_tgt.get(), state.data(), state.size(), 0) == state.size());
+            common_batch_clear(b);
+            common_batch_add(b, id_last, n_past, { 0 }, false);
+            for (int i = 0; i < n_acc; ++i) {
+                common_batch_add(b, draft[i], n_past + 1 + i, { 0 }, false);
+            }
+            GGML_ASSERT(llama_decode(ctx_tgt.get(), b) == 0);
+        }
+        GGML_ASSERT(common_speculative_process(spec.get(), b));
+        common_speculative_accept(spec.get(), 0, (uint16_t) n_acc);
+
+        n_accepted += n_acc;
+        prompt_tgt.push_back(id_last);
+        for (int i = 0; i < n_acc; ++i) {
+            prompt_tgt.push_back(draft[i]);
+        }
+        n_past += n_acc + 1;
+        id_last = ids.back();
+        out.insert(out.end(), ids.begin(), ids.end());
+    }
+    llama_batch_free(b);
+    out.resize(n_gen);
+
+    int n_match = 0;
+    while (n_match < n_gen && out[n_match] == ref[n_match]) {
+        n_match++;
+    }
+    const bool ok = n_match == n_gen && n_drafted > 0;
+    printf("%s: %-14s DSpark (taps %d,%d,%d,%d) greedy %d/%d tokens match plain decoding, %d rounds, drafted %d, accepted %d: %s\n",
+            __func__, llm_arch_name(arch), taps[0], taps[1], taps[2], taps[3], n_match, n_gen, n_rounds, n_drafted, n_accepted,
+            ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -930,7 +1169,13 @@ int main(int argc, char ** argv) {
         if (!out.empty()) {
             return save_models(arch, seed, log_level, out);
         }
-        return test_backends(arch, seed, log_level);
+        int ret = test_backends(arch, seed, log_level);
+        for (llm_arch a : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+            if (arch == LLM_ARCH_UNKNOWN || arch == a) {
+                ret |= test_inkling2_dspark(a, seed);
+            }
+        }
+        return ret;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;
