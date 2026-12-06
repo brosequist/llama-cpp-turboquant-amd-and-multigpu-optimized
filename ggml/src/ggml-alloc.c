@@ -1005,8 +1005,21 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// GGML_SCHED_DEBUG_REALLOC=-1: log why a graph needs reallocation (diagnostic)
+static bool ggml_gallocr_log_realloc(void) {
+    static int v = -2;
+    if (v == -2) {
+        const char * e = getenv("GGML_SCHED_DEBUG_REALLOC");
+        v = e ? atoi(e) : 0;
+    }
+    return v < 0;
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     if (galloc->n_nodes != graph->n_nodes) {
+        if (ggml_gallocr_log_realloc()) {
+            GGML_LOG_WARN("%s: nodes %d -> %d\n", __func__, galloc->n_nodes, graph->n_nodes);
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
@@ -1014,6 +1027,9 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     if (galloc->n_leafs != graph->n_leafs) {
+        if (ggml_gallocr_log_realloc()) {
+            GGML_LOG_WARN("%s: leafs %d -> %d\n", __func__, galloc->n_leafs, graph->n_leafs);
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
@@ -1025,6 +1041,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+            if (ggml_gallocr_log_realloc()) {
+                GGML_LOG_WARN("%s: node %d %s (%s) [%lld,%lld,%lld,%lld] %zu bytes does not fit\n", __func__, i, node->name, ggml_op_desc(node),
+                        (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3], ggml_nbytes(node));
+            }
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
@@ -1037,6 +1057,9 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
                 continue;
             }
             if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {
+                if (ggml_gallocr_log_realloc()) {
+                    GGML_LOG_WARN("%s: src %d %s of node %s does not fit (%zu bytes)\n", __func__, j, src->name, node->name, ggml_nbytes(src));
+                }
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif

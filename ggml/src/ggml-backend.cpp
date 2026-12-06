@@ -1749,11 +1749,17 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+        const int64_t t_sync0 = sched->debug_realloc < 0 ? ggml_time_us() : 0;
         for (int i = 0; i < sched->n_backends; i++) {
             ggml_backend_synchronize(sched->backends[i]);
         }
+        const int64_t t_sync1 = sched->debug_realloc < 0 ? ggml_time_us() : 0;
 
         ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        if (sched->debug_realloc < 0) {
+            GGML_LOG_WARN("%s: realloc (backend_ids_changed = %d, nodes = %d, leafs = %d): sync %.2f ms, reserve %.2f ms\n", __func__,
+                    (int) backend_ids_changed, sched->graph.n_nodes, sched->graph.n_leafs, (t_sync1 - t_sync0)/1e3, (ggml_time_us() - t_sync1)/1e3);
+        }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
