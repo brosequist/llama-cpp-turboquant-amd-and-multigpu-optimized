@@ -48,6 +48,10 @@ public:
     // out of line, kpool_layout is incomplete here
     ~llama_memory_hybrid_idx();
 
+    // [TAG_QSA_KPOOL] the k-pool size the indexer cache will use for a K cache of type_k, 0 for the old QSA path
+    // (a turbo K cache, LLAMA_QSA_KPOOL=0, or a model without uniform whole pools)
+    static uint32_t kpool_for(const llama_hparams & hparams, ggml_type type_k);
+
     //
     // llama_memory_i
     //

@@ -53,13 +53,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
 
         // [TAG_QSA_KPOOL] a row holds the raw key and the pooled key side by side
-        // turbo pads each head of a row to 128 for its WHT groups, which does not fit that split, so turbo keeps the old path
-        const bool k_turbo = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 ||
-                             type_k == GGML_TYPE_TURBO5_0 || type_k == GGML_TYPE_TURBO6_0;
-        // LLAMA_QSA_KPOOL=0 keeps the old path, for A/B checks
-        const char * env_kpool = getenv("LLAMA_QSA_KPOOL");
-        const bool   no_kpool  = env_kpool != nullptr && atoi(env_kpool) == 0;
-        hparams_idx.indexer_kpool = k_turbo || no_kpool ? 0 : model.hparams.indexer_kpool;
+        hparams_idx.indexer_kpool = kpool_for(model.hparams, type_k);
 
         hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (hparams_idx.indexer_kpool > 0 ? 2 : 1);
         hparams_idx.n_embd_head_v_full = model.hparams.indexer_head_size;
@@ -78,6 +72,16 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
     mem_idx_stale.fill(POS_CLEAN);
+}
+
+uint32_t llama_memory_hybrid_idx::kpool_for(const llama_hparams & hparams, ggml_type type_k) {
+    // turbo pads each head of a row to 128 for its WHT groups, which does not fit the raw | pooled split, so turbo keeps the old path
+    const bool k_turbo = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 ||
+                         type_k == GGML_TYPE_TURBO5_0 || type_k == GGML_TYPE_TURBO6_0;
+    // LLAMA_QSA_KPOOL=0 keeps the old path, for A/B checks
+    const char * env_kpool = getenv("LLAMA_QSA_KPOOL");
+    const bool   no_kpool  = env_kpool != nullptr && atoi(env_kpool) == 0;
+    return k_turbo || no_kpool ? 0 : hparams.indexer_kpool;
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
