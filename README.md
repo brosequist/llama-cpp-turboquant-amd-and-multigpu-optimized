@@ -15,10 +15,10 @@
 > is prepared on clean branches off his current head in a separate repository,
 > [brosequist/llama-cpp-turboquant-pr](https://github.com/brosequist/llama-cpp-turboquant-pr).
 >
-> **This default branch is the code in production** (currently `deploy/json-object`, deployed 2026-12-05 as `app-a84d698`); it is updated
+> **This default branch is the code in production** (currently `exp/qwen4-rmsrope`, deployed 2026-12-06 as `app-dcb5bec`); it is updated
 > after every deploy. Experiment branches are listed under "Branches" in FORK_OPTIMIZATIONS.md.
-> Qwen4-35B-A3B support and its performance port are on the experimental branches `exp/qwen4` → `exp/qwen4-kpool` → … → `exp/qwen4-rmsrope` (current tip)
-> (not deployed; see "Branches").
+> Qwen4-35B-A3B support and its performance port were built up on the branches `exp/qwen4` → `exp/qwen4-kpool` → … → `exp/qwen4-rmsrope`
+> (the deployed tip; see "Branches").
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
