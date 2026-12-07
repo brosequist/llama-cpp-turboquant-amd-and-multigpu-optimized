@@ -1179,9 +1179,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // positions, which is all find_slot requires (the crash was the image batch itself,
         // whose tokens all carry one temporal position). No server-side change is involved.
         // TODO: revisit after https://github.com/ggml-org/llama.cpp/pull/24669 is merged
+        // Without M-RoPE the draft cache needs consecutive positions (Y = X + 1), so image rows are mirrored like text rows there.
         const bool has_tokens     = batch_in.token != nullptr;
         const bool has_embeddings = batch_in.embd  != nullptr;
-        if (!has_tokens || has_embeddings) {
+        if (!has_tokens && !has_embeddings) {
+            return true;
+        }
+        if (has_embeddings && is_mrope) {
             return true;
         }
 
