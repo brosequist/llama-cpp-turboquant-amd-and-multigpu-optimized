@@ -1952,10 +1952,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     const int64_t n = conv_input->ne[0] - state_cols; // n_seq_tokens
 
+    if (cparams.n_rs_seq == 0) {
+        ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
+                state_cols, channels, n_seqs,
+                conv_input->nb[1], conv_input->nb[2],
+                ggml_row_size(conv_input->type, n));
+
+        // same shape as the tail, so the copy reads the strided view directly (no intermediate cont, as in ggml-org #31443)
+        ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all,
+                state_cols, channels, n_seqs,
+                ggml_row_size(conv_states_all->type, state_cols),
+                conv_states_all->nb[1],
+                kv_head * row_size);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
+
+        return conv_input;
+    }
+
     // all rollback slots in one set_rows instead of one strided copy per slot (ggml-org #31660, ggml-org 040ce199a).
     // A rollback of k tokens reads slot k and the GDN snapshots exist for k < n only, so the slots from n on are
-    // left unwritten, as in build_recurrent_attn. Without rollback (n_rs_seq == 0) this is one set_rows of the
-    // last window into slot 0, which replaces the strided copy (a cudaMemcpy2DAsync per conv layer and graph).
+    // left unwritten, as in build_recurrent_attn.
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
