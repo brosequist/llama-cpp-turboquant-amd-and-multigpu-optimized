@@ -73,14 +73,14 @@ mistaken for a fork that tracks that branch. As of that date it differs from the
 | Base | Rebased onto TheTom head `f7c3638e8` (2026-11-22) on 2026-11-24; nothing of TheTom's is missing as of that date |
 | Mainline llama.cpp | 73 commits cherry-picked from ggml-org/llama.cpp that TheTom's last mainline sync (2026-08-06) does not have, and 3 more ported by hand. The first 21: flash-attention fixes and the RDNA4 head-dim-256 MMA path, MMQ fixes, the batch-1 correctness and security fixes, RMS_NORM + SCALE fusion, the MoE weighted reduction. Added 2026-11-24 from mainline up to `dbaf582af`: MoE NaN and empty-tile fixes, CUDA graph eviction, sticky NaN in recurrent state, on-device state copy sizes, 64-bit `mul_mat_q` offsets, fixes and tuning for NVIDIA (Maxwell, Pascal, Volta, SM103) and other AMD generations (RDNA1, RDNA3.5, RDNA4_M, VEGA20, CDNA3), and the server security fixes [#32098](https://github.com/ggml-org/llama.cpp/pull/32098), [#32113](https://github.com/ggml-org/llama.cpp/pull/32113) and [#32115](https://github.com/ggml-org/llama.cpp/pull/32115). The rest of mainline since 2026-08-06 is **not** here: most of it changes code this tree does not have, and a full merge conflicts in about 180 files |
 | Ports of mainline PRs | Hand ports, adapted to this tree: [#29953](https://github.com/ggml-org/llama.cpp/pull/29953) (MMQ padding), [#22587](https://github.com/ggml-org/llama.cpp/pull/22587) (row-per-warp GDN kernel), [#30803](https://github.com/ggml-org/llama.cpp/pull/30803) (vec flash attention on RDNA4), part of [#26705](https://github.com/ggml-org/llama.cpp/pull/26705), and [#31037](https://github.com/ggml-org/llama.cpp/pull/31037) (trimmed MTP draft head), which mainline has not merged |
-| Multi-GPU | Mixed-architecture HIP routing of float GEMMs through ggml's mmf/mmvf kernels instead of rocBLAS; one TurboQuant InnerQ scale per KV device. Offered to TheTom as [#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420) |
+| Multi-GPU | Mixed-architecture HIP routing of float GEMMs through ggml's mmf/mmvf kernels instead of rocBLAS; one TurboQuant InnerQ scale per KV device, applied in the graph. Offered to TheTom as [#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420) |
 | RDNA4 kernels and fusions | MoE MMVQ routing for single tokens, fused MoE expert sum, gate/up + GLU fusion for 2-4 tokens, rope + SET_ROWS into a q8_0 KV cache, q/k RMS_NORM + MUL + ROPE (ggml-org #26767/#32500), batched CPY, narrow CONCAT, residual ADD folded into RMS_NORM, mmvf block sizes. Each has an off switch (see "Environment knobs added by this fork"). They are tuned and tested on gfx1201 + gfx1200 only |
 | MTP | Only the last `h_nextn` row is kept for prompt batches; optional trimmed and requantized draft head |
 | Server | `response_format: json_object` constrains output with the JSON grammar (the base left it unconstrained, so models could wrap JSON in markdown fences) |
-| Models | Qwen4-35B-A3B (`qwen4exp`, ggml-org #33626 plus mainline's QSA/k-pool performance work) and Inkling 2 / Inkling 2 Mini (`inkling2`, `inkling2_loop`, text + vision, ggml-org #32217 and follow-ups), neither in TheTom's branch. `inkling2_loop` splits `-sm layer` over its physical layers (mainline assigns all weights to the first device); see "Branches" |
+| Models | Qwen4-35B-A3B (`qwen4exp`, ggml-org #33626 plus mainline's QSA/k-pool performance work) and Inkling 2 / Inkling 2 Mini (`inkling2`, `inkling2_loop`, text + vision, ggml-org #32217 and follow-ups), neither in TheTom's branch. `inkling2_loop` splits `-sm layer` over its physical layers (mainline assigns all weights to the first device). The DSpark drafter for Inkling 2 (`--spec-type draft-dspark`) is a hand port of ggml-org #32218; see "Branches" |
 | Build | `.devops/rocm.Dockerfile` uses ROCm 10.1.0 (TheTom: 7.2.1); the production image is built with `ROCM_DOCKER_ARCH='gfx1200;gfx1201'` only |
 | Tooling | Converter and Python dependencies moved to transformers 5; web UI dependency updates (see "Dependency updates") |
-| CI | GitHub Actions are disabled here. The branch is tested on gfx1201 + gfx1200 (ROCm 10.1) only. The NVIDIA CUDA build (12.8.1) compiles, but nothing has been run on an NVIDIA card, and Metal and Vulkan are not built; TheTom's CI and test gates do not run on it |
+| CI | GitHub Actions are disabled here. The branch is tested on gfx1201 + gfx1200 (ROCm 10.1) only. The NVIDIA CUDA build (12.8.1) compiles, but this tree has not been run on an NVIDIA card (only the #420 branch has, on an RTX 5060), and Metal and Vulkan are not built; TheTom's CI and test gates do not run on it |
 
 Known limits, raised in the review of #420, that apply to this branch as well:
 
@@ -89,7 +89,10 @@ Known limits, raised in the review of #420, that apply to this branch as well:
 - An MTP draft cache that shares layers with the target reads the target's InnerQ scale. With `TURBO_INNERQ` unset the
   scale is all ones, so output is unchanged.
 - With partial offload (`-ngl` below the layer count) a single-GPU run holds two InnerQ scale copies, one on CPU and one
-  on the GPU.
+  on the GPU. `TURBO_INNERQ` does not help there: on the #420 branch turbo4 at `-ngl 20` had PPL 34.2 with it off and 37.4
+  with it on.
+- With `TURBO_INNERQ` set, a sequence state saved before a KV cache started to use the scale does not match that cache
+  afterwards.
 - Server behaviour inherited from the mainline security fixes: http(s) media URLs (`image_url` and similar) that resolve to
   a private or local address are refused unless `--media-allow-private-urls` is given, and `--tools`, MCP servers or the
   MCP proxy on a non-loopback address without an API key need `--allow-unauthenticated-tools`.
@@ -105,6 +108,20 @@ Known limits, raised in the review of #420, that apply to this branch as well:
 | **Chunked mmf for float GEMMs on mixed archs** (ours, `ggml-cuda.cu`) | rocBLAS/Tensile's code-object cache isn't keyed by GPU arch. With gfx1200 and gfx1201 in one process, a gfx1200 kernel got launched on the gfx1201 → `no kernel image` abort on large prefill | 14B and larger models run split across both GPUs. Single-GPU and same-arch setups are untouched |
 | **Chunked mmvf for the F32 MoE router** (ours) | The same bug on cohere2moe's F32 `ffn_gate_inp`, which has no RDNA4 MMA, so mmf declines it | North-Mini-Code runs dual-GPU at 262K. Before, it returned 502s on large prompts |
 | ggml-org **[#29953](https://github.com/ggml-org/llama.cpp/pull/29953)** port: MMQ src1 padding | Out-of-bounds reads for 1–7-column batches | Correctness only; no performance change |
+| **`GGML_PREC_F32` kept in the mixed-arch routing** (ours, 2026-12-16) | F16/BF16 GEMMs that ask for F32 precision went to mmf, which ignores the request | They go to mmvf. `test-backend-ops` MUL_MAT `prec=f32` on gfx1201 and gfx1200: 0/4 before, 4/4 after; all float MUL_MAT 632/632 |
+| **64-bit channel offsets in mmvf** (ours, 2026-12-16) | 32-bit products could overflow on large tensors | Correctness only |
+| **InnerQ scale applied in the graph** (ours, 2026-12-16) | With `TURBO_INNERQ` set, the forward scale was active only on the device that finished calibration and the inverse on all of them, or on none in `GGML_BACKEND_DL` builds | Both directions read the same per-device tensor, and each KV cache starts to use it when it is empty. See the table below. Off by default, and then output is unchanged |
+
+InnerQ fix, Qwen3-1.7B Q8_0, perplexity on 16 chunks of 1024 tokens (lower is better), `TURBO_INNERQ=1000`:
+
+| KV | Cards | InnerQ off | On, before | On, after |
+|---|---|---:|---:|---:|
+| turbo6 | 2 | 14.62 | 37.00 | 14.45 |
+| turbo4 | 2 | 36.35 | 55.19 | 15.68 |
+| turbo4 | 1 | 36.30 | 31.73 | 16.26 |
+
+When calibration ends inside an 8192-token prompt, turbo6 now equals InnerQ off (19.17; 27.65 before). q8_0 and f16 KV are
+unchanged (14.38 and 14.45).
 
 ROCm 10.1 fixes the underlying rocBLAS bug (ROCm/rocm-libraries#4781). We keep our workaround anyway because it is
 faster (pp4096 1606 vs 1544 t/s without it). `GGML_CUDA_NO_MIXED_ARCH_WORKAROUND=1` turns it off.
@@ -203,7 +220,8 @@ performance-neutral: pp4096 1606 → 1611, and decode is within run-to-run noise
 - **#410 was split into three PRs** at TheTom's request. The first,
   **[TheTom/llama-cpp-turboquant#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420)** (multi-GPU: mixed-arch
   routing and per-device InnerQ scale), was reviewed on 2026-11-22; the review items were addressed and the branch rebased
-  onto `f7c3638e8` on 2026-11-24 (pp4096 767 -> 1563 t/s against that head). The MoE/mmv kernels and the GDN fusions
+  onto `f7c3638e8` on 2026-11-24 (pp4096 767 -> 1563 t/s against that head). A second review was answered on 2026-12-15
+  with three commits (F32 precision, 64-bit mmvf offsets, InnerQ in the graph), which are cherry-picked here. The MoE/mmv kernels and the GDN fusions
   follow as the second and third PR once #420 is merged. The PR branches live in
   [brosequist/llama-cpp-turboquant-pr](https://github.com/brosequist/llama-cpp-turboquant-pr).
 - **ggml-org/llama.cpp**: the single-token MoE MMVQ routing (`GGML_CUDA_MMVQ_MOE_N1`) ports to mainline as a one-line
@@ -280,8 +298,11 @@ TheTom's own knobs (`GGML_CUDA_Q8CACHE`, `GGML_CUDA_FUSE_CHAIN`, `TURBO_*`, …)
 
 ## Branches
 
-**`bump/thetom-1021-mainline` (the default branch) is the production code**: after each deploy, the deployed branch is
-merged into it (first done 2026-10-26 for `exp/qwen-q5k` / `app-7f2bd32`). Before that it carried only these docs on
+**`bump/thetom-1021-mainline` (the default branch) holds the last fork code that ran in production** (`app-643776b`), plus the
+2026-12-16 fixes from the review of #420, which were tested on both cards but not deployed. Since 2026-12-07 production runs
+mainline llama.cpp with the patches in
+[brosequist/llama-cpp-rdna4-multigpu](https://github.com/brosequist/llama-cpp-rdna4-multigpu), without TurboQuant. Until then,
+after each deploy, the deployed branch was merged into this one (first done 2026-10-26 for `exp/qwen-q5k` / `app-7f2bd32`). Before that it carried only these docs on
 top of the 2026-10-24 code.
 
 
@@ -296,7 +317,7 @@ top of the 2026-10-24 code.
 
 **Qwen4 (deployed 2026-12-06 as `app-dcb5bec` from `exp/qwen4-rmsrope`).** `exp/qwen4` = `deploy/json-object`'s base + Qwen4-35B-A3B support (ggml-org #33626 on the fork's qwen4exp, merged tensors #31028) + the json_object fix + a port of mainline's qwen4exp performance work: MoE MMQ tile width (#28552), GDN column kernel with 4 columns per warp, now the default (#30087; `GGML_CUDA_GDN_ROWS=1` selects the row kernel), hc ops and the hc_post chain fusion (#28901, #30602), rms_norm+mul (#28896), `ggml_top_k_mask` (#30640) with block-level QSA selection, a fix for a graph reallocation and full sync every ubatch under pipeline parallelism (the reserve graph had no indexer context), scheduler fixes (#26040, #29634), the qwen3-coder parser fix (#30557) and separate graph arenas for batches with and without outputs (#28549). `exp/qwen4-kpool` = `exp/qwen4` + mainline's persistent QSA k-pool (pooled indexer keys kept in the cache, only new pools re-pooled; sparse flash attention over the selection; `LLAMA_QSA_KPOOL=0` restores the old path) and the 4-head lightning-indexer kernels (#29825, #29901). Qwen4 IQ4_XS on the two cards, q8_0 KV (turbo KV keeps the old QSA path): pp2048 1253 → 1696 t/s, tg128 37.8 → 44.4, pp512 at 8K depth 701 → 1368, decode at 8K 30.9 → 38.9 (mainline: 2766 / 44.5 / 2083 / 41.9); KLD vs mainline at 16K 0.0146. `exp/qwen4-kpool` also fixes two bugs in the fork's qwen4exp PLE n-gram history (present since the original port): after rejected MTP drafts the history was left short, so the next tokens hashed EOS instead of their real predecessors (draft rollback NMSE 8e-3 -> 5e-15), and the second sequence of a multi-sequence ubatch read the wrong history offset (only with more than one server slot). `test-llama-archs` now checks draft rollback and multi-sequence batches for every recurrent or hybrid arch. With both fixes, 51 replayed n8n requests agree with mainline Qwen4 100% (Gmail), 95% (Calendar) and 100% (cluster agent); replay wall time 428 s (mainline 307 s, fork before the port 585 s).
 
-**Qwen4 follow-up branches (2026-12-05/06), each on top of the previous; the last one is in production:**
+**Qwen4 follow-up branches (2026-12-05/06), each on top of the previous:**
 - `exp/qwen4-rmsnorm` = `exp/qwen4-kpool` + the float4 rms_norm of ggml-org [#29720](https://github.com/ggml-org/llama.cpp/pull/29720) (rms_norm kernel time now equal to mainline). Qwen4 pp2048 1694 -> 1732 t/s, pp512 at 8K 1384 -> 1420, qwen3.8 pp2048 1582 -> 1604.
 - `exp/qwen4-moelin` = + ggml-org [#31047](https://github.com/ggml-org/llama.cpp/pull/31047) (linear MoE data layout for MMQ/MMF; hand-merged, MoE tile choice now on every architecture as upstream) + fewer per-ubatch strided copies in the qwen4exp graph + `LLAMA_GRAPH_TIMING`. Qwen4 pp2048 1744 -> 1827; numerics unchanged.
 - `exp/qwen4-rmsrope` = + the RMS_NORM + MUL + ROPE/MROPE/IMROPE fusion of ggml-org [#26767](https://github.com/ggml-org/llama.cpp/pull/26767) and [#32500](https://github.com/ggml-org/llama.cpp/pull/32500) (`GGML_CUDA_RMS_NORM_ROPE=0` disables it; it fires on qwen35 and qwen4exp and matches mainline's kernel counts, speed unchanged) + k-pool counts padded to power-of-two buckets + the long-context prefill fixes below + mainline's CUDA/HIP top-k for rows wider than 1024 (ggml-org [#27466](https://github.com/ggml-org/llama.cpp/pull/27466), [#28713](https://github.com/ggml-org/llama.cpp/pull/28713), [#31084](https://github.com/ggml-org/llama.cpp/pull/31084); without CUB the fork's HIP TOP_K stopped at 1024 columns, so the k-pool top-k ran on the CPU once per layer). Deployed 2026-12-06 as `app-dcb5bec` for every model; superseded the same day by `exp/inkling2` (`app-b8a484b`), which is this branch plus the Inkling port (release checks: full `test-backend-ops` on both cards with only the known `*_cr` flakes, qwen3.8 and north unchanged in decode and faster in long prefill: north 8K prompt 2116 -> 4418 t/s).
@@ -310,7 +331,11 @@ top of the 2026-10-24 code.
 - the indexed bias runs in the vec (decode) and tile (prefill) kernels for head sizes 64/128 and for every KV type the vec kernel has. Turbo K/V at prefill has no indexed-bias kernel and falls back to the dense per-head mask;
 - with thinking off (`enable_thinking: false`) and no effort given, the template gets `reasoning_effort="none"` (mainline does this through `reasoning_effort_levels`).
 
-Inkling 2 Mini, unsloth UD-Q4_K_XL, q8_0 KV, two cards (`--device ROCm1,ROCm0 -sm layer -ts 1/1`): KLD vs mainline (bartowski Q6_K) at 16K 0.0031, 97.8% same top token; pp2048 614 t/s at `-ub 256` (527 at `-ub 128`), decode 30.5 t/s (mainline Q6_K with a 1/3 split: 863 / 27.4). Context 262144 fits with `-ub 128` (VRAM peak 14.2 / 12.1 GB after a 110K prompt; 392 t/s prefill on that prompt, 20 t/s decode); the bias table grows with context x ubatch, so 262K at `-ub 256` does not. The native 1M context does not fit two 16 GB cards (its KV alone is ~13 GB). Not ported: the DSpark drafter, the token-level parser/grammar rework (#32833) and the CUDA fusions after #33063. Release checks for `app-b8a484b`: full `test-backend-ops` on both cards (one known `*_cr` flake), Qwen3.8, North and Qwen4 unchanged in speed, output and KLD.
+Inkling 2 Mini, unsloth UD-Q4_K_XL, q8_0 KV, two cards (`--device ROCm1,ROCm0 -sm layer -ts 1/1`): KLD vs mainline (bartowski Q6_K) at 16K 0.0031, 97.8% same top token; pp2048 614 t/s at `-ub 256` (527 at `-ub 128`), decode 30.5 t/s (mainline Q6_K with a 1/3 split: 863 / 27.4). Context 262144 fits with `-ub 128` (VRAM peak 14.2 / 12.1 GB after a 110K prompt; 392 t/s prefill on that prompt, 20 t/s decode); the bias table grows with context x ubatch, so 262K at `-ub 256` does not. The native 1M context does not fit two 16 GB cards (its KV alone is ~13 GB). Not ported: the token-level parser/grammar rework (#32833) and the CUDA fusions after #33063. Release checks for `app-b8a484b`: full `test-backend-ops` on both cards (one known `*_cr` flake), Qwen3.8, North and Qwen4 unchanged in speed, output and KLD.
+
+**Inkling 2 DSpark drafter (deployed 2026-12-07 as `app-643776b` from `exp/inkling2-dspark`, merged here 2026-12-16).** A hand port of ggml-org [#32218](https://github.com/ggml-org/llama.cpp/pull/32218) onto this tree's DFlash code. Image rows are mirrored into the draft when the target has no M-RoPE; without that, every image request failed. `test-llama-archs` checks that greedy DSpark decoding gives the same tokens as plain decoding for `inkling2` and `inkling2_loop`. Use it with `-md <drafter> --spec-type draft-dspark --spec-draft-n-max 3`.
+
+Checks on the merged tree (2026-12-16, gfx1201 + gfx1200, ROCm 10.1): `test-llama-archs` in a static build on each card 343 OK, 0 failed, 231 skipped; the TurboQuant ops, SET_ROWS and ROPE in `test-backend-ops` on both cards; Inkling 2 Mini with its drafter answers a math, a code and an image request (code: 141 of 219 drafted tokens accepted). The full `test-backend-ops` suite was not repeated.
 
 Where Qwen4 stands on `exp/qwen4-rmsrope` (2026-12-06): at parity with mainline. GPU kernel time was already within ~2% of mainline; the remaining gap was host-side. At 8K depth the scheduler reallocated and synchronized both GPUs on almost every prefill ubatch (70 reallocations, ~4 s), and the k-pool top-k ran on the CPU. Four fixes, all needed:
 - the MoE expert sum takes the single-token path for zero rows too (a 0-row output gather changed the graph by 13 nodes);

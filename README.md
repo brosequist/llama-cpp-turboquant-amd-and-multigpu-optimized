@@ -15,11 +15,12 @@
 > is prepared on clean branches off his current head in a separate repository,
 > [brosequist/llama-cpp-turboquant-pr](https://github.com/brosequist/llama-cpp-turboquant-pr).
 >
-> **This default branch is the code in production** (currently `exp/inkling2`, deployed 2026-12-06 as `app-b8a484b`); it is updated
-> after every deploy. Experiment branches are listed under "Branches" in FORK_OPTIMIZATIONS.md.
+> **This default branch is the last fork code that ran in production** (`exp/inkling2-dspark`, deployed 2026-12-07 as `app-643776b`),
+> plus later fixes. Production has since moved to mainline llama.cpp with the patches in
+> [brosequist/llama-cpp-rdna4-multigpu](https://github.com/brosequist/llama-cpp-rdna4-multigpu), without TurboQuant. Experiment branches are listed under "Branches" in FORK_OPTIMIZATIONS.md.
 > Qwen4-35B-A3B support and its performance port were built up on the branches `exp/qwen4` → `exp/qwen4-kpool` → … → `exp/qwen4-rmsrope`;
-> Inkling 2 Mini support (`inkling2_loop`) is on `exp/inkling2`, which is `exp/qwen4-rmsrope` plus the Inkling port (the deployed tip;
-> see "Branches" in FORK_OPTIMIZATIONS.md).
+> Inkling 2 Mini support (`inkling2_loop`) is on `exp/inkling2`, which is `exp/qwen4-rmsrope` plus the Inkling port, and its DSpark drafter on `exp/inkling2-dspark`
+> (see "Branches" in FORK_OPTIMIZATIONS.md).
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
