@@ -480,6 +480,8 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size         = 0;
     uint32_t dflash_selector_rank           = 0;
     uint32_t dflash_selector_top_k          = 0;
+    bool     dspark_f_rnn                   = false; // Inkling2 DSpark: the rnn markov head reads f_rnn (the token+embd draft batch)
+    bool     dflash_inject_raw              = false; // per-layer ctx_mix drafts: inject the raw target features, no encoder
 
 
 

@@ -132,6 +132,21 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DSpark.gguf \
 `--spec-draft-conf-min P` truncates each drafted block at the first position whose predicted
 acceptance (from the draft's confidence head, if present) falls below `P` (default 0 = disabled).
 
+Inkling 2 (`inkling2`, `inkling2_loop`) ships its DSpark drafter as `mtp.safetensors`; the mainline
+converter (ggml-org #32218, `convert_hf_to_gguf.py --dspark`, not ported to this fork) writes it as a
+`dflash` GGUF. The drafter has no fc: each layer mixes the target features itself (`blk.N.ctx_mix`),
+and its rnn Markov head reads a mix of the features of the last committed token (`has_markov_context`).
+Its target taps count layer *visits* of the looped model, the last one being the final norm output:
+
+```bash
+llama-server -m Inkling-2-Mini.gguf -md dspark-Inkling-2-Mini-Q8_0.gguf \
+    --spec-type draft-dspark --spec-draft-n-max 3 -ngld 99 -fa on --jinja
+```
+
+The draft has no confidence head, so `--spec-draft-p-min` must stay 0. This fork's Markov chain is
+greedy; at a positive temperature the target verifies the draft with its own sampler (mainline's
+in-graph probabilistic draws with rejection sampling are not ported).
+
 Currently only drafts with a Qwen3 backbone are supported; support for other backbones
 (e.g. Gemma4) is planned.
 

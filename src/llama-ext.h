@@ -152,6 +152,14 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
 
+// DFlash/DSpark draft with per-layer context K/V (ctx_mix, Inkling2 DSpark): llama_decode takes the raw
+// target features (n_target_layers * n_embd_target wide embd rows, no tokens) instead of the encoder output
+LLAMA_API bool llama_model_dflash_inject_raw(const struct llama_model * model);
+
+// the target graph sets the layer input at index n_layer (llama_set_embeddings_layer_inp(ctx, n_layer)) to its
+// final norm output (Inkling2); for the other targets a DFlash id of n_layer reads the unmasked h_nextn instead
+LLAMA_API bool llama_model_has_layer_inp_final(const struct llama_model * model);
+
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model
