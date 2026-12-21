@@ -73,7 +73,7 @@ mistaken for a fork that tracks that branch. As of that date it differs from the
 | Base | Rebased onto TheTom head `f7c3638e8` (2026-11-22) on 2026-11-24; nothing of TheTom's is missing as of that date |
 | Mainline llama.cpp | 73 commits cherry-picked from ggml-org/llama.cpp that TheTom's last mainline sync (2026-08-06) does not have, and 3 more ported by hand. The first 21: flash-attention fixes and the RDNA4 head-dim-256 MMA path, MMQ fixes, the batch-1 correctness and security fixes, RMS_NORM + SCALE fusion, the MoE weighted reduction. Added 2026-11-24 from mainline up to `dbaf582af`: MoE NaN and empty-tile fixes, CUDA graph eviction, sticky NaN in recurrent state, on-device state copy sizes, 64-bit `mul_mat_q` offsets, fixes and tuning for NVIDIA (Maxwell, Pascal, Volta, SM103) and other AMD generations (RDNA1, RDNA3.5, RDNA4_M, VEGA20, CDNA3), and the server security fixes [#32098](https://github.com/ggml-org/llama.cpp/pull/32098), [#32113](https://github.com/ggml-org/llama.cpp/pull/32113) and [#32115](https://github.com/ggml-org/llama.cpp/pull/32115). The rest of mainline since 2026-08-06 is **not** here: most of it changes code this tree does not have, and a full merge conflicts in about 180 files |
 | Ports of mainline PRs | Hand ports, adapted to this tree: [#29953](https://github.com/ggml-org/llama.cpp/pull/29953) (MMQ padding), [#22587](https://github.com/ggml-org/llama.cpp/pull/22587) (row-per-warp GDN kernel), [#30803](https://github.com/ggml-org/llama.cpp/pull/30803) (vec flash attention on RDNA4), part of [#26705](https://github.com/ggml-org/llama.cpp/pull/26705), and [#31037](https://github.com/ggml-org/llama.cpp/pull/31037) (trimmed MTP draft head), which mainline has not merged |
-| Multi-GPU | Mixed-architecture HIP routing of float GEMMs through ggml's mmf/mmvf kernels instead of rocBLAS; one TurboQuant InnerQ scale per KV device, applied in the graph. Offered to TheTom as [#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420) |
+| Multi-GPU | Mixed-architecture HIP routing of float GEMMs through ggml's mmf/mmvf kernels instead of rocBLAS; one TurboQuant InnerQ scale per KV device, applied in the graph. Merged by TheTom as [#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420), except the scale in the graph, which is offered as [#437](https://github.com/TheTom/llama-cpp-turboquant/pull/437) |
 | RDNA4 kernels and fusions | MoE MMVQ routing for single tokens, fused MoE expert sum, gate/up + GLU fusion for 2-4 tokens, rope + SET_ROWS into a q8_0 KV cache, q/k RMS_NORM + MUL + ROPE (ggml-org #26767/#32500), batched CPY, narrow CONCAT, residual ADD folded into RMS_NORM, mmvf block sizes. Each has an off switch (see "Environment knobs added by this fork"). They are tuned and tested on gfx1201 + gfx1200 only |
 | MTP | Only the last `h_nextn` row is kept for prompt batches; optional trimmed and requantized draft head |
 | Server | `response_format: json_object` constrains output with the JSON grammar (the base left it unconstrained, so models could wrap JSON in markdown fences) |
@@ -91,8 +91,10 @@ Known limits, raised in the review of #420, that apply to this branch as well:
 - With partial offload (`-ngl` below the layer count) a single-GPU run holds two InnerQ scale copies, one on CPU and one
   on the GPU. `TURBO_INNERQ` does not help there: on the #420 branch turbo4 at `-ngl 20` had PPL 34.2 with it off and 37.4
   with it on.
-- With `TURBO_INNERQ` set, a sequence state saved before a KV cache started to use the scale does not match that cache
-  afterwards.
+- With `TURBO_INNERQ` set, a state saved with one InnerQ scale restores into a cache that uses another only when that
+  cache holds no other cells. Otherwise the restore fails with an error and the caller has to reprocess the prompt.
+  A state saved with an active scale is not readable by older builds (they report a layer count mismatch).
+  Server context checkpoints with `TURBO_INNERQ` set are not tested.
 - Server behaviour inherited from the mainline security fixes: http(s) media URLs (`image_url` and similar) that resolve to
   a private or local address are refused unless `--media-allow-private-urls` is given, and `--tools`, MCP servers or the
   MCP proxy on a non-loopback address without an API key need `--allow-unauthenticated-tools`.
@@ -111,6 +113,7 @@ Known limits, raised in the review of #420, that apply to this branch as well:
 | **`GGML_PREC_F32` kept in the mixed-arch routing** (ours, 2026-12-16) | F16/BF16 GEMMs that ask for F32 precision went to mmf, which ignores the request | They go to mmvf. `test-backend-ops` MUL_MAT `prec=f32` on gfx1201 and gfx1200: 0/4 before, 4/4 after; all float MUL_MAT 632/632 |
 | **64-bit channel offsets in mmvf** (ours, 2026-12-16) | 32-bit products could overflow on large tensors | Correctness only |
 | **InnerQ scale applied in the graph** (ours, 2026-12-16) | With `TURBO_INNERQ` set, the forward scale was active only on the device that finished calibration and the inverse on all of them, or on none in `GGML_BACKEND_DL` builds | Both directions read the same per-device tensor, and each KV cache starts to use it when it is empty. See the table below. Off by default, and then output is unchanged |
+| **InnerQ scale for sliding window caches and saved states** (ours, 2026-12-18, found by TheTom's review) | With `TURBO_INNERQ` set, Gemma 3 scaled the KV write but not the read (the sliding window context did not pass the scale on), and a state saved with one scale decoded wrongly in a cache with another | `test-llama-archs` InnerQ check on CPU for LLAMA and GEMMA3, 18/18 (a uniform scale cancels, mismatched states are adopted by an empty cache or rejected). Gemma 3 12B, 2 cards, 8 chunks, on: turbo4 PPL 10.37 (10.48 before, 10.52 off), turbo6 10.48 (10.62 before, 10.43 off); these gaps are inside the +/- 0.5 error, so the CPU check is the evidence |
 
 InnerQ fix, Qwen3-1.7B Q8_0, perplexity on 16 chunks of 1024 tokens (lower is better), `TURBO_INNERQ=1000`:
 
@@ -221,8 +224,11 @@ performance-neutral: pp4096 1606 → 1611, and decode is within run-to-run noise
   **[TheTom/llama-cpp-turboquant#420](https://github.com/TheTom/llama-cpp-turboquant/pull/420)** (multi-GPU: mixed-arch
   routing and per-device InnerQ scale), was reviewed on 2026-11-22; the review items were addressed and the branch rebased
   onto `f7c3638e8` on 2026-11-24 (pp4096 767 -> 1563 t/s against that head). A second review was answered on 2026-12-15
-  with three commits (F32 precision, 64-bit mmvf offsets, InnerQ in the graph), which are cherry-picked here. The MoE/mmv kernels and the GDN fusions
-  follow as the second and third PR once #420 is merged. The PR branches live in
+  with three commits (F32 precision, 64-bit mmvf offsets, InnerQ in the graph), which are cherry-picked here. TheTom
+  merged #420 on 2026-12-19 without the InnerQ-in-graph commit; that commit, with fixes for two review findings
+  (Gemma 3 sliding window caches, saved states), is
+  **[#437](https://github.com/TheTom/llama-cpp-turboquant/pull/437)** and is also cherry-picked here. The MoE/mmv
+  kernels and the GDN fusions follow as later PRs. The PR branches live in
   [brosequist/llama-cpp-turboquant-pr](https://github.com/brosequist/llama-cpp-turboquant-pr).
 - **ggml-org/llama.cpp**: the single-token MoE MMVQ routing (`GGML_CUDA_MMVQ_MOE_N1`) ports to mainline as a one-line
   dispatch change in `mmvq.cu`, since mainline's MoE kernel already handles every fused form. On mainline: Gemma 4
